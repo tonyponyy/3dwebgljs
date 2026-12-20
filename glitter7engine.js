@@ -24,6 +24,9 @@ const BILLBOARD_STRIDE = 5; // posición 3, escala 1, tile 1
 const MODEL_STRIDE = 17; // rotación 9, posición 3, escala 1, opciones 4
 const MODEL_VERTEX_STRIDE = 11; // posición 3, UV 2, normal 3, color 3
 
+const NO_ROTATION = { x: 0, y: 0, z: 0 };
+const byDepthFarFirst = (a, b) => b.depth - a.depth;
+
 // Datos por instancia que se rellenan en cada frame sin crear arrays nuevos
 class InstanceBuffer {
   constructor(gl, stride) {
@@ -38,15 +41,31 @@ class InstanceBuffer {
     this.count = 0;
   }
 
-  push(values) {
+  // Reserva sitio para una instancia y devuelve dónde empieza
+  _reserve() {
     const offset = this.count * this.stride;
     if (offset + this.stride > this.data.length) {
       const bigger = new Float32Array(this.data.length * 2);
       bigger.set(this.data);
       this.data = bigger;
     }
-    this.data.set(values, offset);
     this.count++;
+    return offset;
+  }
+
+  push(values) {
+    this.data.set(values, this._reserve());
+  }
+
+  // Igual que push, sin crear un array en cada llamada
+  push5(a, b, c, d, e) {
+    const offset = this._reserve();
+    const data = this.data;
+    data[offset] = a;
+    data[offset + 1] = b;
+    data[offset + 2] = c;
+    data[offset + 3] = d;
+    data[offset + 4] = e;
   }
 
   upload() {
@@ -160,6 +179,10 @@ class Glitter7engine {
     this.chunks = new Map(); // Trozos de terreno ya construidos
     this._flatIndependentObjects = [];
     this.lastCamera = this.camera;
+    this._visibleBillboards = []; // se reutilizan en cada frame
+    this._billboardPool = [];
+    this._billboardPoolUsed = 0;
+    this._modelCache = new WeakMap(); // datos de los modelos independientes
 
     // Inicializar
     this.initTextures();
@@ -643,7 +666,9 @@ class Glitter7engine {
   out vec3 v_ray; // x, altura, y
 
   void main() {
-    gl_Position = vec4(a_position, 0.0, 1.0);
+    // Profundidad 1, lo más lejos posible: el suelo se dibuja después de los
+    // bloques y la GPU se salta los píxeles que ya tapan
+    gl_Position = vec4(a_position, 1.0, 1.0);
     // Inversa de getViewProjection para un punto a profundidad 1
     float right = a_position.x * 0.5;
     float up = (a_position.y - 0.4) * 0.5;
@@ -839,6 +864,7 @@ class Glitter7engine {
     }
     this.chunks.clear();
     this._solidHeights = new Float32Array(this.MAP_WIDTH * this.MAP_HEIGHT).fill(-1);
+    this._surfaces = new Array(this.MAP_WIDTH * this.MAP_HEIGHT);
     this._terrainRampEnabled = this.RAMP_ENABLED;
   }
 
@@ -1039,14 +1065,24 @@ class Glitter7engine {
     const mapX = Math.floor(x);
     const mapY = Math.floor(y);
     if (!this.isInsideMap(mapX, mapY)) return 0;
-    let surface = 0;
-    for (const obj of this.getCellObjects(mapX, mapY)) {
-      if (obj.type === "block") surface = Math.max(surface, obj.y + obj.height);
-      else if (obj.type === "ramp") {
-        surface = Math.max(surface, obj.y + this.getRampHeight(obj.rampInfo, x - mapX, y - mapY));
+    if (this._terrainRampEnabled !== this.RAMP_ENABLED) this.invalidateTerrain();
+
+    // Lo que hay en la casilla se calcula una vez; aquí solo queda la rampa
+    const index = mapY * this.MAP_WIDTH + mapX;
+    let cell = this._surfaces[index];
+    if (cell === undefined) {
+      cell = { top: 0, rampY: 0, rampInfo: null };
+      for (const obj of this.getCellObjects(mapX, mapY)) {
+        if (obj.type === "block") cell.top = Math.max(cell.top, obj.y + obj.height);
+        else if (obj.type === "ramp") {
+          cell.rampY = obj.y;
+          cell.rampInfo = obj.rampInfo;
+        }
       }
+      this._surfaces[index] = cell;
     }
-    return surface;
+    if (!cell.rampInfo) return cell.top;
+    return Math.max(cell.top, cell.rampY + this.getRampHeight(cell.rampInfo, x - mapX, y - mapY));
   }
 
   // Hasta qué altura la casilla es un bloque macizo sin transparencias.
@@ -1089,17 +1125,27 @@ class Glitter7engine {
     const billboards = [];
     const x0 = chunkX * CHUNK_SIZE;
     const y0 = chunkY * CHUNK_SIZE;
+    // Techos de los bloques: se juntan al final en rectángulos grandes
+    const topTiles = new Int32Array(CHUNK_SIZE * CHUNK_SIZE); // 0 = sin techo
+    const topHeights = new Float32Array(CHUNK_SIZE * CHUNK_SIZE);
 
     for (let y = y0; y < Math.min(y0 + CHUNK_SIZE, this.MAP_HEIGHT); y++) {
       for (let x = x0; x < Math.min(x0 + CHUNK_SIZE, this.MAP_WIDTH); x++) {
         for (const obj of this.getCellObjects(x, y)) {
-          if (obj.type === "block") this._bakeBlock(verts, obj, x, y);
-          else if (obj.type === "ramp") this._bakeRamp(verts, obj, x, y);
+          if (obj.type === "block") {
+            this._bakeBlockWalls(verts, obj, x, y);
+            if (!obj.covered) {
+              const i = (y - y0) * CHUNK_SIZE + (x - x0);
+              topTiles[i] = obj.tile;
+              topHeights[i] = obj.y + obj.height;
+            }
+          } else if (obj.type === "ramp") this._bakeRamp(verts, obj, x, y);
           else if (obj.type === "model3d") models.push(obj);
           else billboards.push(obj);
         }
       }
     }
+    this._bakeTops(verts, topTiles, topHeights, x0, y0);
 
     const chunk = { models, billboards, vao: null, buffer: null, vertexCount: 0 };
     if (verts.length) {
@@ -1123,24 +1169,55 @@ class Glitter7engine {
     return chunk;
   }
 
-  _bakeBlock(verts, { x, y, z, tile, height, covered }, mapX, mapY) {
+  // Vértices de la malla del terreno: p = [x, altura, y, u, v].
+  // Las caras delanteras van en sentido horario en pantalla (frontFace CW).
+  // Los tiles con transparencias se ven por dentro: llevan también la cara de atrás.
+  _pushQuad(verts, tile, nx, ny, nz, a, b, c, d) {
+    const order = this.opaqueTiles.has(tile) ? [a, b, c, a, c, d] : [a, b, c, a, c, d, a, c, b, a, d, c];
+    for (const p of order) verts.push(p[0], p[1], p[2], p[3], p[4], nx, ny, nz, tile);
+  }
+
+  // Une los techos contiguos de igual altura y tile en un solo rectángulo.
+  // La textura se repite (REPEAT), así que cada casilla se sigue viendo igual.
+  _bakeTops(verts, tiles, heights, x0, y0) {
+    const N = CHUNK_SIZE;
+    const done = new Uint8Array(N * N);
+    for (let row = 0; row < N; row++) {
+      for (let col = 0; col < N; col++) {
+        const i = row * N + col;
+        const tile = tiles[i];
+        if (!tile || done[i]) continue;
+        const h = heights[i];
+        const same = (j) => !done[j] && tiles[j] === tile && heights[j] === h;
+
+        let w = 1;
+        while (col + w < N && same(i + w)) w++;
+        let d = 1;
+        grow: while (row + d < N) {
+          for (let k = 0; k < w; k++) if (!same(i + d * N + k)) break grow;
+          d++;
+        }
+        for (let r = 0; r < d; r++) done.fill(1, i + r * N, i + r * N + w);
+
+        const [l, r, n, s] = [x0 + col, x0 + col + w, y0 + row, y0 + row + d];
+        this._pushQuad(verts, tile, 0, 1, 0, [l, h, s, 0, 0], [r, h, s, w, 0], [r, h, n, w, d], [l, h, n, 0, d]);
+      }
+    }
+  }
+
+  _bakeBlockWalls(verts, { x, y, z, tile, height }, mapX, mapY) {
     const top = y + height;
-    const quad = (a, b, c, d, nx, ny, nz) => {
-      for (const p of [a, b, c, a, c, d]) verts.push(...p, nx, ny, nz, tile);
-    };
     const [l, r, n, s] = [x - 0.5, x + 0.5, z - 0.5, z + 0.5];
 
-    if (!covered) {
-      quad([l, top, s, 0, 0], [r, top, s, 1, 0], [r, top, n, 1, 1], [l, top, n, 0, 1], 0, 1, 0);
-    }
     // Cada lateral empieza donde termina el bloque vecino
     const wall = (dx, dz, ax, az, au, bx, bz, bu) => {
       const bottom = Math.max(y, this._getSolidHeight(mapX + dx, mapY + dz));
       if (bottom >= top) return;
       const [v0, v1] = [bottom - y, height];
-      quad(
+      this._pushQuad(
+        verts, tile, dx, 0, dz,
         [ax, bottom, az, au, v0], [bx, bottom, bz, bu, v0],
-        [bx, top, bz, bu, v1], [ax, top, az, au, v1], dx, 0, dz
+        [bx, top, bz, bu, v1], [ax, top, az, au, v1]
       );
     };
     wall(0, 1, l, s, 0, r, s, 1);
@@ -1151,12 +1228,17 @@ class Glitter7engine {
 
   _bakeRamp(verts, { x, y, z, tile, rampInfo }, mapX, mapY) {
     const v = this.getRampVertices(rampInfo);
+    // Con transparencias, cada triángulo también al revés (vértices 0, 2, 1)
+    const orders = this.opaqueTiles.has(tile) ? [[0, 8, 16]] : [[0, 8, 16], [0, 16, 8]];
     for (let t = 0; t < v.length; t += 24) {
       const isWall = v[t + 6] === 0;
       if (isWall && this._getSolidHeight(mapX + v[t + 5], mapY + v[t + 7]) >= y + 1) continue;
-      for (let i = t; i < t + 24; i += 8) {
-        verts.push(x + v[i], y + v[i + 1], z + v[i + 2]);
-        verts.push(v[i + 3], v[i + 4], v[i + 5], v[i + 6], v[i + 7], tile);
+      for (const order of orders) {
+        for (const k of order) {
+          const i = t + k;
+          verts.push(x + v[i], y + v[i + 1], z + v[i + 2]);
+          verts.push(v[i + 3], v[i + 4], v[i + 5], v[i + 6], v[i + 7], tile);
+        }
       }
     }
   }
@@ -1316,7 +1398,9 @@ class Glitter7engine {
       sinA: Math.sin(camera.angle),
       cosP: Math.cos(pitch),
       sinP: Math.sin(pitch),
+      cullSlope: 0.5 + this.FRUSTUM_MARGIN,
     };
+    this.view.cullRadius = Math.sqrt(1 + this.view.cullSlope * this.view.cullSlope);
     this.view.matrix = this.getViewProjection(camera);
   }
 
@@ -1358,9 +1442,9 @@ class Glitter7engine {
   _isVisible(camera, x, y, z, radius) {
     const depth = this._getDepth(camera, x, y, z);
     if (depth < -radius || depth > this.MAX_RENDER_DISTANCE + radius) return false;
-    const side = Math.abs((x - camera.x) * this.view.cosA + (z - camera.y) * this.view.sinA);
-    const slope = 0.5 + this.FRUSTUM_MARGIN;
-    return side - depth * slope <= radius * Math.sqrt(1 + slope * slope);
+    const view = this.view;
+    const side = Math.abs((x - camera.x) * view.cosA + (z - camera.y) * view.sinA);
+    return side - depth * view.cullSlope <= radius * view.cullRadius;
   }
 
   // ============================================
@@ -1378,6 +1462,8 @@ class Glitter7engine {
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
+    gl.frontFace(gl.CW); // así están escritas las mallas del motor
+    gl.cullFace(gl.BACK);
     gl.enable(gl.BLEND);
     // El canal alfa se trata aparte para que el canvas no quede transparente
     gl.blendFuncSeparate(
@@ -1388,8 +1474,6 @@ class Glitter7engine {
     if (this.SKYDOME_ENABLED) this.renderSkydome(camera);
 
     if (this.tileCount > 0) {
-      this.renderGround(camera);
-
       gl.depthMask(true);
       gl.clear(gl.DEPTH_BUFFER_BIT);
       gl.enable(gl.DEPTH_TEST);
@@ -1397,7 +1481,7 @@ class Glitter7engine {
 
       const chunks = this._collect(
         camera,
-        independentObjects.length ? independentObjects.flat(2) : this._flatIndependentObjects
+        independentObjects.length ? independentObjects : this._flatIndependentObjects
       );
 
       // 1. Lo opaco, en cualquier orden: lo resuelve la profundidad
@@ -1405,8 +1489,13 @@ class Glitter7engine {
       this._drawBlocks(camera, chunks);
       this._drawModels(camera);
 
-      // 2. Lo que tiene transparencia, encima
+      // 2. El suelo, al fondo del todo: solo se calcula donde no hay nada delante
       gl.enable(gl.BLEND);
+      gl.depthMask(false);
+      this.renderGround(camera);
+      gl.depthMask(true);
+
+      // 3. Lo que tiene transparencia, encima
       this._drawBillboards(camera);
       gl.disable(gl.DEPTH_TEST);
     }
@@ -1418,20 +1507,10 @@ class Glitter7engine {
     this.blockInstances.clear();
     this.billboardInstances.clear();
     for (const model of this.models3D.values()) model.instances.clear();
+    this._visibleBillboards.length = 0;
+    this._billboardPoolUsed = 0;
 
     const visibleChunks = [];
-    const billboards = [];
-    const addObject = (obj, isStatic) => {
-      if (obj.type === "model3d") this._addModel(camera, obj, isStatic);
-      else if (obj.type === "billboard") {
-        // radio: el sprite mide 2 x 2 por su escala
-        if (!this._isVisible(camera, obj.x, obj.y + obj.scale, obj.z, obj.scale * 1.5)) return;
-        obj.depth = this._getDepth(camera, obj.x, obj.y, obj.z);
-        billboards.push(obj);
-      } else if (this._isVisible(camera, obj.x, obj.y + obj.height / 2, obj.z, obj.height + 1)) {
-        this.blockInstances.push([obj.x, obj.y, obj.z, obj.height, obj.tile]);
-      }
-    };
 
     // Terreno
     const max = this.MAX_RENDER_DISTANCE;
@@ -1442,17 +1521,17 @@ class Glitter7engine {
     const [minX, maxX] = range(camera.x, this.MAP_WIDTH);
     const [minY, maxY] = range(camera.y, this.MAP_HEIGHT);
     const half = CHUNK_SIZE / 2;
+    // Mirando arriba o abajo la altura influye: se amplía el margen
+    const radius = half * Math.SQRT2 + Math.abs(this.view.sinP) * (this._getMaxHeight() + camera.z);
     for (let cy = minY; cy <= maxY; cy++) {
       for (let cx = minX; cx <= maxX; cx++) {
         const x = cx * CHUNK_SIZE + half;
         const z = cy * CHUNK_SIZE + half;
-        // Mirando arriba o abajo la altura influye: se amplía el margen
-        const radius = half * Math.SQRT2 + Math.abs(this.view.sinP) * (this._getMaxHeight() + camera.z);
         if (!this._isVisible(camera, x, camera.z, z, radius)) continue;
         const chunk = this._getChunk(cx, cy);
         if (chunk.vao) visibleChunks.push(chunk);
-        for (const obj of chunk.models) addObject(obj, true);
-        for (const obj of chunk.billboards) addObject(obj, true);
+        for (const obj of chunk.models) this._addModel(camera, obj, true);
+        for (const obj of chunk.billboards) this._addCellObject(camera, obj);
       }
     }
 
@@ -1462,47 +1541,103 @@ class Glitter7engine {
       for (let y = Math.floor(camera.y - max); y <= camera.y + max; y++) {
         for (let x = Math.floor(camera.x - max); x <= camera.x + max; x++) {
           if (this.isInsideMap(x, y) || !this._isVisible(camera, x + 0.5, 0, y + 0.5, 1)) continue;
-          for (const obj of this.getCellObjects(x, y)) {
-            if (obj.type !== "ramp") addObject(obj, false);
-          }
+          for (const obj of this.getCellObjects(x, y)) this._addCellObject(camera, obj);
         }
       }
     }
 
-    // Objetos independientes: en ellos (x, y) es el mapa y z la altura
-    for (const obj of independentObjects) {
-      const common = { x: obj.x, y: obj.z, z: obj.y, tile: obj.tile };
-      if (this.isBillboard(obj.tile)) {
-        addObject({
-          ...common,
-          type: "billboard",
-          scale: obj.scale ?? (this.billboard_scales[obj.tile] || 1.0),
-          orientation: obj.orientation,
-        }, false);
-      } else if (this.isBlock(obj.tile)) {
-        addObject({ ...common, type: "block", height: this.tile_heights[obj.tile] || 1.0 }, false);
-      } else if (obj.type === "model3d") {
-        addObject({
-          ...common,
-          type: "model3d",
-          modelName: obj.modelName,
-          scale: obj.scale || 1.0,
-          rotation: obj.rotation,
-          tileRepeat: obj.tileRepeat,
-          tileScale: obj.tileScale,
-        }, false);
-      }
-    }
+    this._addIndependentObjects(camera, independentObjects, 2);
 
     // De lejos a cerca, para que las transparencias se mezclen bien
-    billboards.sort((a, b) => b.depth - a.depth);
+    const billboards = this._visibleBillboards;
+    billboards.sort(byDepthFarFirst);
     for (const obj of billboards) {
       const tile = this.isRotatableBillboard(obj.tile)
-        ? this.getRotatedBillboardSprite(obj.tile, camera.angle, obj.x, obj.z, obj.orientation ?? null)
+        ? this.getRotatedBillboardSprite(obj.tile, camera.angle, obj.x, obj.z, obj.orientation)
         : obj.tile;
-      this.billboardInstances.push([obj.x, obj.y, obj.z, obj.scale, tile]);
+      this.billboardInstances.push5(obj.x, obj.y, obj.z, obj.scale, tile);
     }
     return visibleChunks;
+  }
+
+  // Un objeto de getCellObjects (x, z en el mapa e y la altura). Las rampas van en el terreno
+  _addCellObject(camera, obj) {
+    if (obj.type === "model3d") this._addModel(camera, obj, false);
+    else if (obj.type === "billboard") {
+      this._addBillboard(camera, obj.x, obj.y, obj.z, obj.scale, obj.tile, null);
+    } else if (obj.type === "block") {
+      this._addBlock(camera, obj.x, obj.y, obj.z, obj.height, obj.tile);
+    }
+  }
+
+  // Objetos independientes: en ellos (x, y) es el mapa y z la altura.
+  // Admite listas dentro de listas, hasta depth niveles (como flat(2))
+  _addIndependentObjects(camera, list, depth) {
+    for (const obj of list) {
+      if (Array.isArray(obj)) {
+        if (depth > 0) this._addIndependentObjects(camera, obj, depth - 1);
+        continue;
+      }
+      const tile = obj.tile;
+      if (this.isBillboard(tile)) {
+        const scale = obj.scale ?? (this.billboard_scales[tile] || 1.0);
+        this._addBillboard(camera, obj.x, obj.z, obj.y, scale, tile, obj.orientation ?? null);
+      } else if (this.isBlock(tile)) {
+        this._addBlock(camera, obj.x, obj.z, obj.y, this.tile_heights[tile] || 1.0, tile);
+      } else if (obj.type === "model3d") {
+        this._addIndependentModel(camera, obj);
+      }
+    }
+  }
+
+  _addBlock(camera, x, y, z, height, tile) {
+    if (!this._isVisible(camera, x, y + height / 2, z, height + 1)) return;
+    this.blockInstances.push5(x, y, z, height, tile);
+  }
+
+  // Los billboards visibles se guardan en objetos reutilizados para ordenarlos
+  _addBillboard(camera, x, y, z, scale, tile, orientation) {
+    // radio: el sprite mide 2 x 2 por su escala
+    if (!this._isVisible(camera, x, y + scale, z, scale * 1.5)) return;
+    let record = this._billboardPool[this._billboardPoolUsed];
+    if (!record) record = this._billboardPool[this._billboardPoolUsed] = {};
+    this._billboardPoolUsed++;
+    record.x = x;
+    record.y = y;
+    record.z = z;
+    record.scale = scale;
+    record.tile = tile;
+    record.orientation = orientation;
+    record.depth = this._getDepth(camera, x, y, z);
+    this._visibleBillboards.push(record);
+  }
+
+  // Sus datos solo se recalculan cuando cambia la posición, el giro o la escala
+  _addIndependentModel(camera, obj) {
+    const model = this.models3D.get(obj.modelName);
+    if (!model) return;
+    const rotation = obj.rotation || NO_ROTATION;
+    const scale = obj.scale || 1.0;
+    let cached = this._modelCache.get(obj);
+    if (
+      !cached || cached.model !== model ||
+      cached.x !== obj.x || cached.y !== obj.y || cached.z !== obj.z || cached.scale !== scale ||
+      cached.rx !== rotation.x || cached.ry !== rotation.y || cached.rz !== rotation.z ||
+      cached.tile !== obj.tile || cached.tileRepeat !== obj.tileRepeat ||
+      cached.tileScale !== obj.tileScale
+    ) {
+      cached = {
+        model, x: obj.x, y: obj.y, z: obj.z, scale,
+        rx: rotation.x, ry: rotation.y, rz: rotation.z,
+        tile: obj.tile, tileRepeat: obj.tileRepeat, tileScale: obj.tileScale,
+        data: this._getModelData(model, {
+          x: obj.x, y: obj.z, z: obj.y, scale, rotation,
+          tile: obj.tile, tileRepeat: obj.tileRepeat, tileScale: obj.tileScale,
+        }),
+      };
+      this._modelCache.set(obj, cached);
+    }
+    this._pushModel(camera, cached.data);
   }
 
   _getMaxHeight() {
@@ -1525,9 +1660,13 @@ class Glitter7engine {
       data = this._getModelData(model, obj);
       if (isStatic) obj.modelData = data;
     }
-    const [cx, cy, cz] = data.center;
-    if (!this._isVisible(camera, cx, cy, cz, data.radius)) return;
-    model.instances.push(data.instance);
+    this._pushModel(camera, data);
+  }
+
+  _pushModel(camera, data) {
+    const center = data.center;
+    if (!this._isVisible(camera, center[0], center[1], center[2], data.radius)) return;
+    data.model.instances.push(data.instance);
   }
 
   _getModelData(model, obj) {
@@ -1643,11 +1782,15 @@ class Glitter7engine {
     this._useWorldProgram(this.blockProgram, camera);
 
     // El terreno ya está en coordenadas del mundo
+    // Sin caras traseras: los tiles con transparencias ya llevan las dos caras
     gl.vertexAttrib4f(Glitter7engine.ATTRIBS.a_instance, 0, 0, 0, 1);
+    gl.enable(gl.CULL_FACE);
     for (const chunk of chunks) {
       gl.bindVertexArray(chunk.vao);
       gl.drawArrays(gl.TRIANGLES, 0, chunk.vertexCount);
     }
+    // Los bloques sueltos pueden tener transparencias y se ven por dentro
+    gl.disable(gl.CULL_FACE);
 
     if (this.blockInstances.count > 0) {
       this.blockInstances.upload();
