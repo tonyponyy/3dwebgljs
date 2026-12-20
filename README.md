@@ -118,6 +118,8 @@ const config = {
   
   // === RAMPAS ===
   rampEnabled: true,           // Activar sistema de rampas automáticas
+  naturalRamps: false,         // true: todas las rampas encajan (terreno natural, sin dientes);
+                               // los caminos de 1 casilla de ancho se suavizan con su entorno
   
   // === CÁMARA ===
   camera: {
@@ -552,6 +554,9 @@ Una casilla suelta o un muro de 1 de ancho no tienen sitio para la pendiente y s
 
 ```javascript
 rampEnabled: true,  // Activar/desactivar rampas
+naturalRamps: false, // true: cada esquina baja a la casilla más baja que la toca.
+                     // Las rampas vecinas siempre encajan (ideal para colinas);
+                     // false: reglas para caminos y pasarelas de 1 casilla de ancho
 
 heightMap: [
   0, 0, 0, 0,

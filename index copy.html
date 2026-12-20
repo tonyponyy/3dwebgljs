@@ -3,8 +3,9 @@
   <meta charset="UTF-8" />
   <title>Motor 3D - Isla en kart</title>
   <style>
-    body { margin: 0; overflow: hidden; background: #333; }
-    canvas { display: block; }
+    body { margin: 0; overflow: hidden; background: #000; }
+    /* Centrado en la ventana; su tamaño lo pone ajustarResolucion() */
+    #glCanvas { display: block; position: absolute; inset: 0; margin: auto; }
 
     #hud {
       position: fixed; left: 10px; top: 10px; padding: 6px 10px;
@@ -382,6 +383,7 @@ const canvas = document.getElementById('glCanvas');
 const engine = new Glitter7engine(canvas, {
 
    rampEnabled: true,
+   naturalRamps: true, // colinas sin dientes: todas las rampas encajan
 
 
 
@@ -441,6 +443,19 @@ heightMap: alturasIniciales
 // Cargar recursos
 imageToBase64("img/img_cielo.png", (img) => engine.loadSkydomeTexture(img))
 cargarSprites();
+
+// ====== Resolución nativa ======
+// El canvas ocupa la ventana en 16:9 (la proyección del motor no corrige
+// otras proporciones) y dibuja un píxel por cada píxel físico de la pantalla.
+function ajustarResolucion() {
+  const ancho = Math.floor(Math.min(innerWidth, innerHeight * 16 / 9));
+  const alto = Math.floor(ancho * 9 / 16);
+  engine.RENDER_SCALE = window.devicePixelRatio || 1;
+  engine.resize(ancho, alto);
+}
+// También salta al cambiar el zoom del navegador o al pasar a pantalla completa
+window.addEventListener('resize', ajustarResolucion);
+ajustarResolucion();
 
 // Añade el kart al spritesheet. Mide 48x48: va abajo y centrado en su
 // casilla de 64, sin reescalar, para que los píxeles no se deformen
