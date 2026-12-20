@@ -64,9 +64,12 @@ gameLoop();
 const config = {
   // === MAPA ===
   tileSize: 16,              // Tamaño de cada tile en píxeles
-  renderScale: 1.0,          // Escala de renderizado (0.5 = mitad resolución)
+  renderScale: 1.0,          // Escala de renderizado (0.5 = mitad resolución). Se aplica al llamar a resize()
   maxRenderDistance: 100,    // Distancia máxima de renderizado
   frustumMargin: 0.4,        // Margen del frustum culling
+  antialias: true,           // Suavizar los bordes de la geometría
+  mipmaps: true,             // Suavizar las texturas lejanas (false = píxeles duros siempre)
+  anisotropy: 8,             // Nitidez del suelo visto de lado (1 = desactivado)
   
   map: {
     mapWidth: 20,            // Ancho del mapa en tiles
@@ -103,7 +106,7 @@ const config = {
       modelName: 'tree',       // Nombre del modelo cargado
       scale: 1.0,              // Escala uniforme
       rotation: { x: 0, y: 0, z: 0 }, // Rotación en radianes
-      height: 0,               // Altura base (usa heightMap si es 0)
+      height: 0,               // Altura base (no la pongas para usar el heightMap)
       offset: { x: 0, y: 0, z: 0 },   // Offset de posición
       groundTile: 1            // Tile de suelo (0 = sin suelo)
     }
@@ -121,7 +124,8 @@ const config = {
     x: 10,                     // Posición X
     y: 10,                     // Posición Y
     z: 1.5,                    // Altura de la cámara
-    angle: 0                   // Ángulo de rotación (radianes)
+    angle: 0,                  // Ángulo de rotación (radianes)
+    pitch: 0                   // Mirar arriba (+) o abajo (-), en radianes
   },
   
   // === ILUMINACIÓN ===
@@ -141,9 +145,7 @@ const config = {
   // === SKYDOME ===
   skydome: {
     enabled: false,            // Activar cúpula celeste con textura
-    radius: 100,               // Radio de la cúpula
-    segments: 32,              // Calidad de la geometría
-    rep_h: 1,                  // Repeticiones horizontales de textura
+    rep_h: 1,                  // Repeticiones en la vuelta completa (número entero, o se verá un corte)
     rep_v: 1                   // Repeticiones verticales de textura
   },
   
@@ -196,6 +198,7 @@ await engine.loadModel('tree', 'models/tree.obj');
 **Parámetros:**
 - `name` (String): Nombre identificador del modelo
 - `objUrl` (String): URL del archivo .obj
+- `options.materials` (Boolean, opcional): usar los colores (`Kd`) del `.mtl` en lugar del spritesheet. Las texturas del `.mtl` no se cargan
 
 **Returns:** Promise
 
@@ -236,6 +239,20 @@ const newMap = [
 ];
 engine.setTileMap(newMap);
 ```
+
+El mapa se escribe igual que en la configuración.
+
+#### `setHeightMap(heightMap)`
+Actualiza las alturas.
+
+#### `invalidateTerrain()`
+El terreno se calcula una vez y se reutiliza. Llama a este método si cambias a mano `engine.tileMap`, `engine.heightMap` o la configuración de los tiles.
+
+#### `setRampEnabled(value)`
+Activa/desactiva las rampas.
+
+#### `getSurfaceHeight(x, y)`
+Altura del terreno tal y como se dibuja, rampas incluidas. Usa las coordenadas del motor, las mismas que la cámara y los objetos.
 
 ---
 
@@ -293,13 +310,6 @@ Activa/desactiva el skydome.
 
 ```javascript
 engine.enableSkydome(true);
-```
-
-#### `setSkydomeRadius(radius)`
-Ajusta el radio de la cúpula celeste.
-
-```javascript
-engine.setSkydomeRadius(150);
 ```
 
 ---
@@ -468,7 +478,7 @@ model3dConfig: {
     modelName: 'tree',
     scale: 1.2,
     rotation: { x: 0, y: Math.PI / 4, z: 0 },
-    height: 0,              // Usa heightMap
+    height: 0,              // A ras de suelo (no la pongas para usar el heightMap)
     offset: { x: 0, y: 0.5, z: 0 },
     groundTile: 1           // Grass debajo
     tileRepeat: true, // si queremos que en vez de expandir la textura del OBJ se ponga en mosaico
@@ -492,8 +502,9 @@ model3dConfig: {
 El motor soporta archivos .OBJ con:
 - Vértices (`v`)
 - Coordenadas de textura (`vt`)
-- Normales (`vn`)
-- Caras triangulares y cuadradas (`f`)
+- Normales (`vn`); si faltan, se calculan por cara
+- Caras de cualquier número de lados (`f`)
+- Colores de materiales (`Kd`), con `materials: true`
 
 **Ejemplo básico:**
 ```obj
@@ -515,35 +526,27 @@ El motor genera automáticamente rampas cuando hay diferencias de altura de **ex
 
 ### Tipos de Rampas
 
-#### 1. Rampa Recta
-Se genera cuando hay un lado alto y los demás iguales.
+La casilla que se inclina es siempre la **más alta** de las dos. Su forma depende de sus 4 esquinas: una esquina baja si la toca (también en diagonal) una casilla exactamente 1 nivel inferior.
+
+| Tipo | Esquinas altas | Cuándo aparece |
+|------|----------------|----------------|
+| Recta (`straight`) | 2 del mismo lado | Borde de una meseta, o paso entre un nivel inferior y otro superior |
+| Esquina exterior (`outer`) | 1 | Esquina de una meseta |
+| Esquina interior (`inner`) | 3 | Esquina de un foso (solo toca en diagonal) |
+| Diagonal (`diagonal`) | 2 opuestas | Dos desniveles que se tocan en diagonal |
 
 ```
 Heightmap:
-1 1 1
-1 2 1  →  Rampa ascendente hacia el norte
-1 1 1
+0 0 0 0 0
+0 1 1 1 0     Las esquinas son "outer", los lados "straight"
+0 1 1 1 0     y el centro se queda plano.
+0 1 1 1 0
+0 0 0 0 0
 ```
 
-#### 2. Esquina Exterior (Convexa)
-Se genera cuando hay dos lados altos adyacentes.
+Una casilla suelta o un muro de 1 de ancho no tienen sitio para la pendiente y se dibujan como bloques.
 
-```
-Heightmap:
-2 2 1
-2 1 1  →  Esquina exterior en el noroeste
-1 1 1
-```
-
-#### 3. Esquina Interior (Cóncava)
-Se genera cuando hay dos lados bajos adyacentes.
-
-```
-Heightmap:
-1 1 2
-1 2 2  →  Esquina interior en el noroeste
-2 2 2
-```
+`test_rampas.html` muestra todos los casos y comprueba que no queden escalones.
 
 ### Configuración
 
@@ -731,10 +734,9 @@ function gameLoop() {
 
 ### Optimizaciones Implementadas
 
-- **Instanced Rendering**: Bloques y billboards del mismo tipo se dibujan en una sola llamada
-- **Frustum Culling**: Solo se renderizan objetos visibles
-- **Distance Culling**: Objetos lejanos no se procesan
-- **Batch Rendering**: Objetos del mismo tipo se agrupan automáticamente
+- **Terreno por trozos**: la geometría de cada 16x16 casillas se calcula una vez y se dibuja en una llamada, sin las caras que tapan los bloques vecinos
+- **Instanced Rendering**: una llamada por modelo, y una para todos los billboards
+- **Frustum Culling** y **Distance Culling**: solo se dibuja lo que puede verse
 
 ### Consejos de Optimización
 
@@ -748,21 +750,15 @@ renderScale: 0.75  // 75% de resolución
 maxRenderDistance: 50  // En lugar de 100
 ```
 
-3. **Limitar segmentos del skydome**
-```javascript
-skydome: {
-  segments: 16  // En lugar de 32
-}
-```
-
 ---
 
 ## Limitaciones Conocidas
 
 - Solo soporta spritesheets horizontales (tiles en fila)
-- Los modelos .OBJ no soportan materiales MTL (usa tiles del spritesheet)
+- De los materiales MTL solo se usan los colores, no las texturas
+- Necesita WebGL2
+- Los objetos por debajo del suelo se ven a través de él
 - Las rampas solo funcionan con diferencias de altura de 1 unidad
-- El skydome no rota con la cámara (solo traslación)
 - No hay soporte para animaciones de sprites (excepto agua)
 
 ---

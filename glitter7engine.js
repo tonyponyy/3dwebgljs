@@ -3,39 +3,81 @@
 //   ▀███▀  ██▄▄▄ ██   ██     ██   ██▄▄▄ ██ ██  ██▀   ██▄▄▄▄ ██ ▀██ ▀███▀ ██ ██ ▀██ ██▄▄▄  By TonyPonyy
 
 //constantes
-const BILLBOARD_MINIM_SIZE = 0.01;
-const FOG_ENABLED_DEFAULT = true;
 const FOG_START_DEFAULT = 30;
 const FOG_END_DEFAULT = 80;
 const CANVAS_POWER_PREFERENCE_DEFAULT = "high-performance";
 const CANVAS_ANTIALIAS_DEFAULT = true;
-const SKYDOME_HORIZONTAL_REP_DEFAULT = "1";
-const SKYDOME_VERTICAL_REP_DEFAULT = "1";
-const SKYDOME_RADIUS_DEFAULT = 100;
-const SKYDOME_SEGMENTS_DEFAULT = 32;
-const SKYDOME_ENABLED_DEFAULT = false;
 const MAX_RENDER_DISTANCE_DEFAULT = 100;
 const FRUSTUM_MARGIN_DEFAULT = 0.4;
-const DEFAULT_BILLBOARD_GROUND_DEFAULT = 0;
-const WATER_TILES_DEFAULT = [];
 const WATER_SPEED_DEFAULT = 0.05;
 const WATER_WAVE_DEFAULT = 0.01;
+const ANISOTROPY_DEFAULT = 8;
+
+const CAMERA_NEAR = 0.1;
+const CAMERA_MAX_PITCH = 1.4;
+const CHUNK_SIZE = 16; // casillas por lado de cada trozo de terreno
+
+// Floats por vértice o por instancia de cada buffer
+const TERRAIN_STRIDE = 9; // posición 3, UV 2, normal 3, tile 1
+const BLOCK_STRIDE = 5; // posición 3, altura 1, tile 1
+const BILLBOARD_STRIDE = 5; // posición 3, escala 1, tile 1
+const MODEL_STRIDE = 17; // rotación 9, posición 3, escala 1, opciones 4
+const MODEL_VERTEX_STRIDE = 11; // posición 3, UV 2, normal 3, color 3
+
+// Datos por instancia que se rellenan en cada frame sin crear arrays nuevos
+class InstanceBuffer {
+  constructor(gl, stride) {
+    this.gl = gl;
+    this.stride = stride;
+    this.buffer = gl.createBuffer();
+    this.data = new Float32Array(stride * 64);
+    this.count = 0;
+  }
+
+  clear() {
+    this.count = 0;
+  }
+
+  push(values) {
+    const offset = this.count * this.stride;
+    if (offset + this.stride > this.data.length) {
+      const bigger = new Float32Array(this.data.length * 2);
+      bigger.set(this.data);
+      this.data = bigger;
+    }
+    this.data.set(values, offset);
+    this.count++;
+  }
+
+  upload() {
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      this.data.subarray(0, this.count * this.stride),
+      gl.STREAM_DRAW
+    );
+  }
+}
 
 class Glitter7engine {
   constructor(canvas, config = {}) {
     this.canvas = canvas;
-    //creamos la camara
-    this.camera = { x: 0, y: 0, z: 0, angle: 0 };
 
     // Configuración
     this.MAX_RENDER_DISTANCE =
       config.maxRenderDistance || MAX_RENDER_DISTANCE_DEFAULT;
-    this.FRUSTUM_MARGIN = this.transformNumber(config.frustumMargin || 0.4);
-    this.TILE_SIZE = this.transformNumber(config.tileSize);
+    this.FRUSTUM_MARGIN = Number(config.frustumMargin ?? FRUSTUM_MARGIN_DEFAULT);
+    this.TILE_SIZE = Number(config.tileSize);
     this.MAP_WIDTH = config.map.mapWidth;
     this.MAP_HEIGHT = config.map.mapHeight;
     this.OUT_LIMIT_TILE = config.out_limit_tile ?? null;
-    this.RENDER_SCALE = this.transformNumber(config.renderScale || 1.0);
+    this.RENDER_SCALE = Number(config.renderScale || 1.0);
+    this.MIPMAPS = config.mipmaps ?? true;
+    this.ANISOTROPY = config.anisotropy ?? ANISOTROPY_DEFAULT;
+
+    // Cámara. angle: giro; pitch: mirar arriba (+) o abajo (-), en radianes
+    this.camera = { x: 0, y: 0, z: 0, angle: 0, pitch: 0, ...config.camera };
 
     // Tiles
     this.billboard_tiles = config.billboardTiles || [];
@@ -43,15 +85,13 @@ class Glitter7engine {
     this.billboard_tiles_set = new Set(this.billboard_tiles);
     this.block_tiles_set = new Set(this.block_tiles);
     this.tile_heights = config.tileHeights || {};
-    this.heightMap = null; // se asigna después del flip en el constructor
-    this.DEFAULT_BILLBOARD_GROUND =
-      config.defaultBillboardGround || DEFAULT_BILLBOARD_GROUND_DEFAULT;
+    this.DEFAULT_BILLBOARD_GROUND = config.defaultBillboardGround || 0;
     this.billboard_ground_tiles = config.billboardGroundTiles || {};
     //aguas
-    this.water_tiles = config.waterTiles || WATER_TILES_DEFAULT;
+    this.water_tiles = config.waterTiles || [];
     this.water_tiles_set = new Set(this.water_tiles);
-    this.WATER_SPEED = config.waterSpeed || WATER_SPEED_DEFAULT;
-    this.WATER_WAVE = config.waterWave || WATER_WAVE_DEFAULT;
+    this.WATER_SPEED = config.waterSpeed ?? WATER_SPEED_DEFAULT;
+    this.WATER_WAVE = config.waterWave ?? WATER_WAVE_DEFAULT;
     this.time = 0; // Para animaciones
     // Billboards rotables y escalas
     this.rotatable_billboards = config.rotatableBillboards || [];
@@ -59,153 +99,74 @@ class Glitter7engine {
     this.billboard_scales = config.billboardScales || {}; // {tile: scale}
 
     //modelos 3d
-    // NUEVO: Configuración de modelos 3D
     this.model3d_tiles = config.model3dTiles || [];
     this.model3d_tiles_set = new Set(this.model3d_tiles);
     this.model3d_config = config.model3dConfig || {}; // {tile: {modelName, scale, rotation, height}}
 
     // Tipos de rampas posibles
-    this.RAMP_ENABLED =
-      config.rampEnabled !== undefined ? config.rampEnabled : true;
+    this.RAMP_ENABLED = config.rampEnabled ?? true;
     this.RAMP_TYPES = {
-      STRAIGHT: "straight", // Rampa recta (1 lado alto, 1 bajo)
-      INNER_CORNER: "inner", // Esquina interior (2 lados altos adyacentes)
-      OUTER_CORNER: "outer", // Esquina exterior (2 lados bajos adyacentes)
+      STRAIGHT: "straight", // Rampa recta (2 esquinas altas en el mismo lado)
+      INNER_CORNER: "inner", // Esquina interior (3 esquinas altas, 1 baja)
+      OUTER_CORNER: "outer", // Esquina exterior (1 esquina alta, 3 bajas)
+      DIAGONAL: "diagonal", // 2 esquinas altas opuestas
       NONE: "none",
     };
 
     // Iluminación
-    if (config.light != null) {
-      this.ILLUMINATION =
-        config.light.illumination !== undefined
-          ? config.light.illumination
-          : true;
-      this.AMBIENT_LIGHT = config.light.ambientLight || 0.5;
-      this.LIGHT_DIFFUSE = config.light.lightDiffuse || 0.7;
-      this.lightDir = config.light.lightDir || [0.3, 0.7, 0.5];
-    } else {
-      (this.ILLUMINATION = true), (this.AMBIENT_LIGHT = 0.5);
-      this.LIGHT_DIFFUSE = 0.7;
-      this.lightDir = [0.3, 0.7, 0.5];
-    }
-
-    if (config.camera) {
-      this.camera.x = config.camera.x || 0;
-      this.camera.y = config.camera.y || 0;
-      this.camera.z = config.camera.z || 0;
-      this.angle = config.camera.angle || 0;
-    }
+    const light = config.light || {};
+    this.ILLUMINATION = light.illumination ?? true;
+    this.AMBIENT_LIGHT = light.ambientLight ?? 0.5;
+    this.LIGHT_DIFFUSE = light.lightDiffuse ?? 0.7;
+    this.lightDir = light.lightDir || [0.3, 0.7, 0.5];
 
     // Colores del cielo
-    if (config.background != null) {
-      this.color1 = this.normalizeColor(config.background.color1) || [
-        0.5, 0.7, 1.0,
-      ];
-      this.color2 =
-        this.normalizeColor(config.background.color2) || this.color1;
-    } else {
-      this.color1 = [0.5, 0.7, 1.0];
-      this.color2 = this.color1;
-    }
+    const background = config.background || {};
+    this.color1 = this.normalizeColor(background.color1 || [0.5, 0.7, 1.0]);
+    this.color2 = this.normalizeColor(background.color2 || this.color1);
 
     // Skydome
-    if (config.skydome) {
-      this.SKYDOME_ENABLED =
-        config.skydome.enabled !== undefined
-          ? config.skydome.enabled
-          : SKYDOME_ENABLED_DEFAULT;
-      this.SKYDOME_RADIUS = config.skydome.radius || SKYDOME_RADIUS_DEFAULT;
-      this.SKYDOME_SEGMENTS =
-        config.skydome.segments || SKYDOME_SEGMENTS_DEFAULT;
-      this.skydomeTexture = null;
-      this.skydome_rep_h = this.transformNumber(
-        config.skydome.rep_h || SKYDOME_HORIZONTAL_REP_DEFAULT
-      );
-      this.skydome_vert_ajust = this.transformNumber(
-        config.skydome.rep_v || SKYDOME_VERTICAL_REP_DEFAULT
-      );
-    } else {
-      this.SKYDOME_ENABLED = SKYDOME_ENABLED_DEFAULT;
-      this.SKYDOME_RADIUS = SKYDOME_RADIUS_DEFAULT;
-      this.SKYDOME_SEGMENTS = SKYDOME_SEGMENTS_DEFAULT;
-      this.skydomeTexture = null;
-      this.skydome_rep_h = this.transformNumber(SKYDOME_HORIZONTAL_REP_DEFAULT);
-      this.skydome_vert_ajust = this.transformNumber(
-        SKYDOME_VERTICAL_REP_DEFAULT
-      );
-    }
+    const skydome = config.skydome || {};
+    this.SKYDOME_ENABLED = skydome.enabled ?? false;
+    this.skydome_rep_h = Number(skydome.rep_h || 1);
+    this.skydome_vert_ajust = Number(skydome.rep_v || 1);
+
     // Niebla
-    if (config.fog) {
-      this.FOG_ENABLED =
-        config.fog.enabled !== undefined
-          ? config.fog.enabled
-          : FOG_ENABLED_DEFAULT;
-      this.FOG_START = config.fog.start || FOG_START_DEFAULT; // Distancia donde empieza la niebla
-      this.FOG_END = config.fog.end || FOG_END_DEFAULT; // Distancia donde es niebla completa
-      this.FOG_COLOR = config.fog.color || this.color1; // Color de la niebla
-    } else {
-      this.FOG_ENABLED = FOG_ENABLED_DEFAULT;
-      this.FOG_START = FOG_START_DEFAULT; // Distancia donde empieza la niebla
-      this.FOG_END = FOG_END_DEFAULT; // Distancia donde es niebla completa
-      this.FOG_COLOR = this.color1; // Color de la niebla
-    }
-    //this.billboardInstanceData = null; // Se inicializa dinámicamente según necesidad
-    //this.maxBillboardInstances = 20; // Aumentar si tienes más billboards
-    //modelo 3d
-    this.models3D = new Map(); // Caché de modelos cargados
-    this.modelBuffers = new Map(); // Buffers WebGL por modelo
+    const fog = config.fog || {};
+    this.FOG_ENABLED = fog.enabled ?? true;
+    this.FOG_START = fog.start ?? FOG_START_DEFAULT; // Distancia donde empieza la niebla
+    this.FOG_END = fog.end ?? FOG_END_DEFAULT; // Distancia donde es niebla completa
+    this.FOG_COLOR = fog.color ? this.normalizeColor(fog.color) : this.color1;
+
     // WebGL Context
-    let contextOptions = this.canvas.getContext("webgl2", {
-      alpha: CANVAS_ANTIALIAS_DEFAULT,
+    this.gl = this.canvas.getContext("webgl2", {
+      alpha: true,
       depth: true,
       stencil: false,
-      antialias: false,
+      antialias: config.antialias ?? CANVAS_ANTIALIAS_DEFAULT,
       premultipliedAlpha: false,
       preserveDrawingBuffer: false,
       powerPreference: CANVAS_POWER_PREFERENCE_DEFAULT, //''default',low-power,'high-performance',
       failIfMajorPerformanceCaveat: false, // <-- para que en chrome pueda usar la gpu
     });
-
-    this.gl = this.canvas.getContext("webgl2", contextOptions);
-
     if (!this.gl) {
-      // Fallback a WebGL1
-      console.warn("WebGL2 no disponible, intentando WebGL1...");
-      this.gl =
-        this.canvas.getContext("webgl", contextOptions) ||
-        this.canvas.getContext("experimental-webgl", contextOptions);
+      throw new Error("Este motor necesita WebGL2 y no está disponible en este navegador");
     }
-
-    if (!this.gl) {
-      throw new Error("WebGL no está disponible en este navegador");
-    }
-
-    // Verificar extensiones necesarias para WebGL1
-    if (!this.gl.getExtension) {
-      console.warn("Contexto WebGL limitado");
-    }
-
-    console.log("WebGL Version:", this.gl.getParameter(this.gl.VERSION));
-    console.log("WebGL Vendor:", this.gl.getParameter(this.gl.VENDOR));
-    console.log("WebGL Renderer:", this.gl.getParameter(this.gl.RENDERER));
 
     // Estado interno
-    this.tile_items_size = 6;
-    this.cachedCosA = 0;
-    this.cachedSinA = 0;
-    this.cameraAngleCache = 0;
-    this.objectCount = 0;
-    this.tempObjects = [];
+    this.models3D = new Map(); // Modelos cargados
+    this.tileCount = 0; // Tiles del spritesheet (0 = sin cargar)
+    this.opaqueTiles = new Set(); // Tiles sin transparencias
+    this.chunks = new Map(); // Trozos de terreno ya construidos
     this._flatIndependentObjects = [];
+    this.lastCamera = this.camera;
 
     // Inicializar
     this.initTextures();
     this.initShaders();
     this.initBuffers();
-    this.initBillboardInstancing(); // ← AÑADIR ESTA LÍNEA
-    this.initUniforms();
     this.heightMap = config.heightMap ? this.flipMapX(config.heightMap) : null;
-    this.setTileMap(this.flipMapX(config.map.array));
+    this.setTileMap(config.map.array);
   }
 
   flipMapX(map) {
@@ -220,252 +181,147 @@ class Glitter7engine {
     this._flatIndependentObjects = objects.flat(2);
   }
 
-  _pushObject(fields) {
-    this.tempObjects[this.objectCount++] = fields;
-  }
+  // ============================================
+  // TEXTURAS
+  // ============================================
 
   initTextures() {
-    this.spriteTexture = this.gl.createTexture();
-    this.tileMapTexture = this.gl.createTexture();
+    const gl = this.gl;
+    const setParams = (target, filter, wrap) => {
+      gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, filter);
+      gl.texParameteri(target, gl.TEXTURE_WRAP_S, wrap);
+      gl.texParameteri(target, gl.TEXTURE_WRAP_T, wrap);
+    };
 
-    this.gl.bindTexture(this.gl.TEXTURE_2D, this.tileMapTexture);
-    this.gl.texParameteri(
-      this.gl.TEXTURE_2D,
-      this.gl.TEXTURE_MIN_FILTER,
-      this.gl.NEAREST
-    );
-    this.gl.texParameteri(
-      this.gl.TEXTURE_2D,
-      this.gl.TEXTURE_MAG_FILTER,
-      this.gl.NEAREST
-    );
-    this.gl.texParameteri(
-      this.gl.TEXTURE_2D,
-      this.gl.TEXTURE_WRAP_S,
-      this.gl.CLAMP_TO_EDGE
-    );
-    this.gl.texParameteri(
-      this.gl.TEXTURE_2D,
-      this.gl.TEXTURE_WRAP_T,
-      this.gl.CLAMP_TO_EDGE
-    );
-    // Textura del skydome
-    this.skydomeTexture = this.gl.createTexture();
-    this.gl.bindTexture(this.gl.TEXTURE_2D, this.skydomeTexture);
-    this.gl.texParameteri(
-      this.gl.TEXTURE_2D,
-      this.gl.TEXTURE_MIN_FILTER,
-      this.gl.LINEAR
-    );
-    this.gl.texParameteri(
-      this.gl.TEXTURE_2D,
-      this.gl.TEXTURE_MAG_FILTER,
-      this.gl.LINEAR
-    );
-    this.gl.texParameteri(
-      this.gl.TEXTURE_2D,
-      this.gl.TEXTURE_WRAP_S,
-      this.gl.REPEAT
-    );
-    this.gl.texParameteri(
-      this.gl.TEXTURE_2D,
-      this.gl.TEXTURE_WRAP_T,
-      this.gl.REPEAT
-    );
+    // Tiles: una capa por tile, así no se mezclan entre ellos al alejarse
+    this.spriteTexture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.spriteTexture);
+    setParams(gl.TEXTURE_2D_ARRAY, gl.NEAREST, gl.REPEAT);
+
+    this.tileMapTexture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.tileMapTexture);
+    setParams(gl.TEXTURE_2D, gl.NEAREST, gl.CLAMP_TO_EDGE);
+
+    this.skydomeTexture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.skydomeTexture);
+    setParams(gl.TEXTURE_2D, gl.LINEAR, gl.REPEAT);
   }
+
+  _loadImage(source, errorMessage) {
+    return new Promise((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error(errorMessage));
+      image.src = source;
+    });
+  }
+
+  // Cargar imagen del spritesheet (tiles en fila horizontal)
+  async loadSpritesheet(imageSource) {
+    const gl = this.gl;
+    const image = await this._loadImage(imageSource, "Error al cargar spritesheet");
+
+    const maxLayers = gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS);
+    const total = Math.max(1, Math.floor(image.width / this.TILE_SIZE));
+    const count = Math.min(total, maxLayers);
+    if (count < total) {
+      console.warn(`El spritesheet tiene ${total} tiles y la GPU solo admite ${maxLayers}`);
+    }
+
+    const tileWidth = image.width / total;
+    const width = Math.round(tileWidth);
+    const height = image.height;
+    const levels = this.MIPMAPS ? Math.floor(Math.log2(Math.max(width, height))) + 1 : 1;
+
+    const tileCanvas = document.createElement("canvas");
+    tileCanvas.width = width;
+    tileCanvas.height = height;
+    const ctx = tileCanvas.getContext("2d", { willReadFrequently: true });
+    ctx.imageSmoothingEnabled = false;
+
+    // texStorage3D es inmutable: hace falta una textura nueva en cada carga
+    gl.deleteTexture(this.spriteTexture);
+    this.spriteTexture = gl.createTexture();
+    const target = gl.TEXTURE_2D_ARRAY;
+    gl.bindTexture(target, this.spriteTexture);
+    gl.texStorage3D(target, levels, gl.RGBA8, width, height, count);
+
+    this.opaqueTiles.clear();
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    // Alfa premultiplicado: evita bordes oscuros en los sprites lejanos
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    for (let i = 0; i < count; i++) {
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(image, i * tileWidth, 0, tileWidth, height, 0, 0, width, height);
+      const pixels = ctx.getImageData(0, 0, width, height);
+      gl.texSubImage3D(
+        target, 0, 0, 0, i, width, height, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels
+      );
+      let opaque = true;
+      for (let p = 3; p < pixels.data.length && opaque; p += 4) opaque = pixels.data[p] === 255;
+      if (opaque) this.opaqueTiles.add(i + 1);
+    }
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+
+    // De cerca píxeles nítidos, de lejos suavizado
+    gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(
+      target,
+      gl.TEXTURE_MIN_FILTER,
+      this.MIPMAPS ? gl.LINEAR_MIPMAP_LINEAR : gl.NEAREST
+    );
+    gl.texParameteri(target, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(target, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    if (this.MIPMAPS) {
+      gl.generateMipmap(target);
+      const ext = gl.getExtension("EXT_texture_filter_anisotropic");
+      if (ext && this.ANISOTROPY > 1) {
+        const max = gl.getParameter(ext.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
+        gl.texParameterf(target, ext.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(this.ANISOTROPY, max));
+      }
+    }
+
+    this.tileCount = count;
+    this.invalidateTerrain(); // ahora se sabe qué tiles son opacos
+  }
+
+  async loadSkydomeTexture(imageSource) {
+    const gl = this.gl;
+    const image = await this._loadImage(
+      imageSource,
+      "Error al cargar textura del skydome"
+    );
+    gl.bindTexture(gl.TEXTURE_2D, this.skydomeTexture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  }
+
+  // ============================================
+  // SHADERS
+  // ============================================
+
+  // Posiciones de los atributos, iguales en todos los programas
+  static ATTRIBS = {
+    a_position: 0,
+    a_texCoord: 1,
+    a_normal: 2,
+    a_tile: 3,
+    a_instance: 4,
+    a_color: 5,
+    a_rotation: 6, // mat3: ocupa 6, 7 y 8
+    a_options: 9,
+  };
 
   initShaders() {
-    // Crear shaders
-    this.program = this.createProgram(this.getGroundVS(), this.getGroundFS());
-    this.billboardProgram = this.createProgram(
-      this.getBillboardVS(),
-      this.getBillboardFS()
-    );
-    this.blockProgram = this.createProgram(
-      this.getBlockVS(),
-      this.getBlockFS()
-    );
+    this.groundProgram = this.createProgram(this.getGroundVS(), this.getGroundFS());
+    this.billboardProgram = this.createProgram(this.getBillboardVS(), this.getBillboardFS());
+    this.blockProgram = this.createProgram(this.getBlockVS(), this.getBlockFS());
+    this.modelProgram = this.createProgram(this.getModelVS(), this.getModelFS());
     this.skyProgram = this.createProgram(this.getSkyVS(), this.getSkyFS());
-    this.skydomeProgram = this.createProgram(
-      this.getSkydomeVS(),
-      this.getSkydomeFS()
-    );
-    this.modelProgram = this.createProgram(
-      this.getModelVS(),
-      this.getModelFS()
-    ); // ✅ NUEVO
+    this.skydomeProgram = this.createProgram(this.getGroundVS(), this.getSkydomeFS());
   }
-
-  // ✅ NUEVO: Vertex Shader para Modelos 3D
-  getModelVS() {
-    return `#version 300 es
-  in vec3 a_position;
-  in vec2 a_texCoord;
-  in vec3 a_normal;
-  
-  uniform vec4 u_camera;
-  uniform vec2 u_resolution;
-  uniform vec3 u_modelPos;
-  uniform float u_modelScale;
-  uniform vec3 u_modelRotation;
-  
-  out vec2 v_texCoord;
-  out float v_depth;
-  out vec3 v_normal;
-  out vec3 v_worldPos;
-  out vec3 v_worldPosRaw; // ✅ NUEVO: posición local escalada para tileRepeat
-
-mat4 rotationMatrix(vec3 rotation) {
-    float cx = cos(rotation.x);
-    float sx = sin(rotation.x);
-    float cy = cos(rotation.y);
-    float sy = sin(rotation.y);
-    float cz = cos(rotation.z);
-    float sz = sin(rotation.z);
-    
-    mat4 rx = mat4(1.0,0.0,0.0,0.0, 0.0,cx,-sx,0.0, 0.0,sx,cx,0.0, 0.0,0.0,0.0,1.0);
-    mat4 ry = mat4(cy,0.0,sy,0.0, 0.0,1.0,0.0,0.0, -sy,0.0,cy,0.0, 0.0,0.0,0.0,1.0);
-    mat4 rz = mat4(cz,-sz,0.0,0.0, sz,cz,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0);
-    return ry * rx * rz;
-  }
-  
-  void main() {
-    mat4 rotMat = rotationMatrix(u_modelRotation);
-    vec3 rotatedPos = (rotMat * vec4(a_position, 1.0)).xyz;
-    vec3 scaledPos = rotatedPos * u_modelScale;
-    
-    vec3 worldPos = scaledPos + u_modelPos;
-    v_worldPos = worldPos;
-    v_worldPosRaw = scaledPos; // ✅ NUEVO: posición local para el triplanar mapping
-    
-    float dx = worldPos.x - u_camera.x;
-    float dy = worldPos.z - u_camera.y;
-    
-    float angle = u_camera.w;
-    float cosA = cos(-angle);
-    float sinA = sin(-angle);
-    
-    float rotX = dx * cosA - dy * sinA;
-    float rotY = dx * sinA + dy * cosA;
-    
-    if (rotY < 0.5) {
-      gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
-      v_texCoord = a_texCoord;
-      v_depth = -1.0;
-      v_normal = (rotMat * vec4(a_normal, 0.0)).xyz;
-      return;
-    }
-    
-    float horizon = 0.3;
-    float screenX = 0.5 + rotX / rotY;
-    float screenY = 1.0 - (horizon + (u_camera.z - worldPos.y) / rotY);
-    
-    gl_Position = vec4(
-      screenX * 2.0 - 1.0,
-      screenY * 2.0 - 1.0,
-      rotY / ${this.MAX_RENDER_DISTANCE}.0,
-      1.0
-    );
-    
-    v_texCoord = a_texCoord;
-    v_depth = rotY;
-    v_normal = (rotMat * vec4(a_normal, 0.0)).xyz;
-  }`;
-  }
-
-  // ✅ NUEVO: Fragment Shader para Modelos 3D (igual que blocks)
-  getModelFS() {
-    return `#version 300 es
-  precision highp float;
-  in vec2 v_texCoord;
-  in float v_depth;
-  in vec3 v_normal;
-  in vec3 v_worldPos;
-  in vec3 v_worldPosRaw;       // ✅ NUEVO
-  out vec4 outColor;
-  
-  uniform sampler2D u_spritesheet;
-  uniform int u_spriteIndex;
-  uniform float u_spriteCount;
-  uniform vec3 u_lightDir;
-  uniform bool u_illumination;
-  uniform float u_ambient;
-  uniform float u_diffuse;
-  uniform bool u_fogEnabled;
-  uniform float u_fogStart;
-  uniform float u_fogEnd;
-  uniform vec3 u_fogColor;
-  uniform vec4 u_camera;
-  uniform bool u_tileRepeat;   // ✅ NUEVO: activa modo mosaico (como los bloques)
-  uniform float u_tileScale;   // ✅ NUEVO: escala del mosaico (1.0 = 1 tile/unidad)
-
-  float calculateAO() {
-    vec3 localPos = fract(v_worldPos);
-    float heightFactor = smoothstep(0.0, 0.4, localPos.y);
-    float ao = mix(0.8, 1.0, heightFactor);
-    if (abs(v_normal.y) < 0.3) { ao *= 0.93; }
-    else if (v_normal.y > 0.9) { ao = 1.0; }
-    return ao;
-  }
-  
-  void main() {
-    if (v_depth < 0.0) discard;
-    
-    float spriteWidth = 1.0 / u_spriteCount;
-    vec2 uv;
-    
-    if (u_tileRepeat) {
-      // ✅ NUEVO: Triplanar mapping — proyecta la textura en los 3 planos del espacio
-      // local del modelo, igual que los bloques. La cara dominante (por normal)
-      // elige el plano XZ, ZY o XY para obtener el efecto mosaico.
-      vec3 absNormal = abs(v_normal);
-      vec3 sp = v_worldPosRaw * u_tileScale;
-
-      if (absNormal.y >= absNormal.x && absNormal.y >= absNormal.z) {
-        // Cara horizontal (suelo / techo)
-        uv = fract(sp.xz);
-      } else if (absNormal.x >= absNormal.z) {
-        // Cara lateral en X
-        uv = fract(sp.zy);
-        uv.y = 1.0 - uv.y;
-      } else {
-        // Cara lateral en Z
-        uv = fract(sp.xy);
-        uv.y = 1.0 - uv.y;
-      }
-    } else {
-      // Modo normal: UVs del archivo OBJ
-      uv = v_texCoord;
-      uv.y = 1.0 - uv.y;
-    }
-
-    // Aplicar sprite del atlas
-    uv.x = uv.x * spriteWidth + float(u_spriteIndex - 1) * spriteWidth;
-    
-    vec4 color = texture(u_spritesheet, uv);
-    if (color.a < 0.1) discard;
-  
-    vec3 finalColor = color.rgb;
-    float ao = calculateAO();
-    finalColor *= ao;
-    
-    if (u_illumination) {
-      float diffuseLight = max(dot(normalize(v_normal), u_lightDir), 0.0);
-      float lighting = u_ambient + diffuseLight * u_diffuse;
-      finalColor *= lighting;
-    }
-    
-    if (u_fogEnabled) {
-      float heightFactor = 1.0 - clamp(u_camera.z / 10.0, 0.0, 1.0);
-      float enhancedFogEnd = u_fogEnd * (1.0 + heightFactor * 0.5);
-      float fogFactor = clamp((enhancedFogEnd - v_depth) / (enhancedFogEnd - u_fogStart), 0.0, 1.0);
-      finalColor = mix(u_fogColor, finalColor, fogFactor);
-    }
-    
-    outColor = vec4(finalColor, color.a);
-  }`;
-  }
-
 
   createShader(type, source) {
     const shader = this.gl.createShader(type);
@@ -478,21 +334,261 @@ mat4 rotationMatrix(vec3 rotation) {
     return shader;
   }
 
+  // Devuelve { program, uniforms: { u_nombre: posición } }
   createProgram(vsSource, fsSource) {
-    const vs = this.createShader(this.gl.VERTEX_SHADER, vsSource);
-    const fs = this.createShader(this.gl.FRAGMENT_SHADER, fsSource);
-    const program = this.gl.createProgram();
-    this.gl.attachShader(program, vs);
-    this.gl.attachShader(program, fs);
-    this.gl.linkProgram(program);
-    if (!this.gl.getProgramParameter(program, this.gl.LINK_STATUS)) {
-      console.error("Program error:", this.gl.getProgramInfoLog(program));
-      throw new Error(this.gl.getProgramInfoLog(program));
+    const gl = this.gl;
+    const vs = this.createShader(gl.VERTEX_SHADER, vsSource);
+    const fs = this.createShader(gl.FRAGMENT_SHADER, fsSource);
+    const program = gl.createProgram();
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    for (const [name, location] of Object.entries(Glitter7engine.ATTRIBS)) {
+      gl.bindAttribLocation(program, location, name);
     }
-    return program;
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      console.error("Program error:", gl.getProgramInfoLog(program));
+      throw new Error(gl.getProgramInfoLog(program));
+    }
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+
+    const uniforms = {};
+    const uniformCount = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < uniformCount; i++) {
+      const { name } = gl.getActiveUniform(program, i);
+      uniforms[name] = gl.getUniformLocation(program, name);
+    }
+    return { program, uniforms };
   }
 
-  // Métodos para obtener el código de los shaders
+  // Número como literal float de GLSL (1 -> "1.0")
+  glslFloat(n) {
+    return Number.isInteger(Number(n)) ? Number(n).toFixed(1) : String(Number(n));
+  }
+
+  // Trozos de GLSL compartidos por los shaders del mundo
+  getFogGLSL() {
+    return `
+  uniform vec4 u_camera;
+  uniform bool u_fogEnabled;
+  uniform float u_fogStart;
+  uniform float u_fogEnd;
+  uniform vec3 u_fogColor;
+
+  // 1 = sin niebla, 0 = niebla completa. Más densa cerca del suelo
+  float fogFactor(float depth) {
+    if (!u_fogEnabled) return 1.0;
+    float heightFactor = 1.0 - clamp(u_camera.z / 10.0, 0.0, 1.0);
+    float fogEnd = u_fogEnd * (1.0 + heightFactor * 0.5);
+    return clamp((fogEnd - depth) / max(fogEnd - u_fogStart, 0.001), 0.0, 1.0);
+  }`;
+  }
+
+  getTilesGLSL() {
+    return `
+  precision highp sampler2DArray;
+  uniform sampler2DArray u_tiles;
+
+  // La textura tiene el alfa premultiplicado
+  vec4 unpremultiply(vec4 c) {
+    return vec4(c.rgb / max(c.a, 0.001), c.a);
+  }`;
+  }
+
+  getLightGLSL() {
+    return `
+  uniform vec3 u_lightDir;
+  uniform bool u_illumination;
+  uniform float u_ambient;
+  uniform float u_diffuse;
+
+  vec3 shade(vec3 color, vec3 normal, float height) {
+    // AO: la base de cada nivel y las caras laterales, más oscuras
+    float ao = mix(0.8, 1.0, smoothstep(0.0, 0.4, fract(max(height - 0.001, 0.0))));
+    if (abs(normal.y) < 0.3) ao *= 0.93;
+    else if (normal.y > 0.9) ao = 1.0;
+    color *= ao;
+
+    if (u_illumination) {
+      color *= u_ambient + max(dot(normal, u_lightDir), 0.0) * u_diffuse;
+    }
+    return color;
+  }`;
+  }
+
+  // Terreno precalculado (a_instance constante) y bloques sueltos (instanciados)
+  getBlockVS() {
+    return `#version 300 es
+  in vec3 a_position;
+  in vec2 a_texCoord;
+  in vec3 a_normal;
+  in float a_tile;
+  in vec4 a_instance; // posición y altura
+
+  uniform mat4 u_viewProj;
+
+  out vec2 v_texCoord;
+  out float v_depth;
+  out vec3 v_normal;
+  out float v_height;
+  flat out float v_layer;
+
+  void main() {
+    float height = a_instance.w;
+    vec3 worldPos = a_position * vec3(1.0, height, 1.0) + a_instance.xyz;
+    gl_Position = u_viewProj * vec4(worldPos, 1.0);
+
+    float isVertical = 1.0 - abs(a_normal.y);
+    v_texCoord = vec2(a_texCoord.x, a_texCoord.y * mix(1.0, height, isVertical));
+    v_depth = gl_Position.w;
+    v_height = worldPos.y;
+    v_normal = a_normal;
+    v_layer = a_tile - 1.0;
+  }`;
+  }
+
+  getBlockFS() {
+    return `#version 300 es
+  precision highp float;
+  in vec2 v_texCoord;
+  in float v_depth;
+  in vec3 v_normal;
+  in float v_height;
+  flat in float v_layer;
+  out vec4 outColor;
+  ${this.getTilesGLSL()}
+  ${this.getLightGLSL()}
+  ${this.getFogGLSL()}
+
+  void main() {
+    vec4 color = unpremultiply(texture(u_tiles, vec3(v_texCoord.x, 1.0 - v_texCoord.y, v_layer)));
+    if (color.a < 0.1) discard;
+    vec3 finalColor = shade(color.rgb, normalize(v_normal), v_height);
+    outColor = vec4(mix(u_fogColor, finalColor, fogFactor(v_depth)), 1.0);
+  }`;
+  }
+
+  getModelVS() {
+    return `#version 300 es
+  in vec3 a_position;
+  in vec2 a_texCoord;
+  in vec3 a_normal;
+  in vec3 a_color;
+  in mat3 a_rotation;
+  in vec4 a_instance; // posición y escala
+  in vec4 a_options;  // tile, tileRepeat, tileScale, usar materiales
+
+  uniform mat4 u_viewProj;
+
+  out vec2 v_texCoord;
+  out float v_depth;
+  out vec3 v_normal;
+  out float v_height;
+  out vec3 v_localPos; // posición local escalada para tileRepeat
+  out vec3 v_color;
+  flat out vec4 v_options;
+
+  void main() {
+    v_localPos = a_rotation * a_position * a_instance.w;
+    vec3 worldPos = v_localPos + a_instance.xyz;
+    gl_Position = u_viewProj * vec4(worldPos, 1.0);
+
+    v_texCoord = a_texCoord;
+    v_depth = gl_Position.w;
+    v_height = worldPos.y;
+    v_normal = a_rotation * a_normal;
+    v_color = a_color;
+    v_options = a_options;
+  }`;
+  }
+
+  getModelFS() {
+    return `#version 300 es
+  precision highp float;
+  in vec2 v_texCoord;
+  in float v_depth;
+  in vec3 v_normal;
+  in float v_height;
+  in vec3 v_localPos;
+  in vec3 v_color;
+  flat in vec4 v_options;
+  out vec4 outColor;
+  ${this.getTilesGLSL()}
+  ${this.getLightGLSL()}
+  ${this.getFogGLSL()}
+
+  void main() {
+    vec3 normal = normalize(v_normal);
+    vec2 uv = vec2(v_texCoord.x, 1.0 - v_texCoord.y);
+
+    if (v_options.y > 0.5) {
+      // tileRepeat: la textura se proyecta en mosaico, como en los bloques,
+      // sobre el plano que más mira hacia la cara
+      vec3 absNormal = abs(normal);
+      vec3 p = v_localPos * v_options.z;
+      if (absNormal.y >= absNormal.x && absNormal.y >= absNormal.z) uv = p.xz;
+      else if (absNormal.x >= absNormal.z) uv = vec2(p.z, 1.0 - p.y);
+      else uv = vec2(p.x, 1.0 - p.y);
+    }
+
+    vec4 color = unpremultiply(texture(u_tiles, vec3(uv, v_options.x - 1.0)));
+    if (v_options.w > 0.5) color = vec4(v_color, 1.0);
+    if (color.a < 0.1) discard;
+    vec3 finalColor = shade(color.rgb, normal, v_height);
+    outColor = vec4(mix(u_fogColor, finalColor, fogFactor(v_depth)), 1.0);
+  }`;
+  }
+
+  getBillboardVS() {
+    return `#version 300 es
+  in vec2 a_position; // -1 a 1
+  in vec4 a_instance; // posición de la base y escala
+  in float a_tile;
+
+  uniform mat4 u_viewProj;
+  uniform vec2 u_cameraRight; // derecha de la cámara en el plano del suelo
+
+  out vec2 v_texCoord;
+  out float v_depth;
+  flat out float v_layer;
+
+  void main() {
+    float side = a_position.x * a_instance.w;
+    vec3 worldPos = a_instance.xyz + vec3(
+      u_cameraRight.x * side,
+      (a_position.y + 1.0) * a_instance.w,
+      u_cameraRight.y * side
+    );
+    gl_Position = u_viewProj * vec4(worldPos, 1.0);
+    v_texCoord = (a_position + 1.0) * 0.5;
+    v_depth = gl_Position.w;
+    v_layer = a_tile - 1.0;
+  }`;
+  }
+
+  getBillboardFS() {
+    return `#version 300 es
+  precision highp float;
+  in vec2 v_texCoord;
+  in float v_depth;
+  flat in float v_layer;
+  out vec4 outColor;
+  ${this.getTilesGLSL()}
+  ${this.getFogGLSL()}
+
+  void main() {
+    vec2 uv = vec2(v_texCoord.x, 1.0 - v_texCoord.y);
+    // Que el borde no coja píxeles del lado contrario
+    vec2 halfTexel = 0.5 / vec2(textureSize(u_tiles, 0).xy);
+    uv = clamp(uv, halfTexel, 1.0 - halfTexel);
+
+    vec4 color = unpremultiply(texture(u_tiles, vec3(uv, v_layer)));
+    if (color.a < 0.1) discard;
+    outColor = vec4(mix(u_fogColor, color.rgb, fogFactor(v_depth)), color.a);
+  }`;
+  }
+
   getSkyVS() {
     return `#version 300 es
     in vec2 a_position;
@@ -515,388 +611,170 @@ mat4 rotationMatrix(vec3 rotation) {
       outColor = vec4(mix(u_color1, u_color2, t), 1.0);
     }`;
   }
-  getSkydomeVS() {
-    return `#version 300 es
-  in vec3 a_position;
-  uniform mat4 u_viewMatrix;
-  uniform mat4 u_projMatrix;
-  out vec3 v_position;
-  
-  void main() {
-    v_position = a_position;
-    vec4 worldPos = vec4(a_position, 1.0);
-    vec4 viewPos = u_viewMatrix * worldPos;
-    gl_Position = u_projMatrix * viewPos;
-  }`;
-  }
 
+  // Cada píxel mira en qué dirección apunta, con la misma cámara que el
+  // suelo: así el cielo gira con el mundo y queda infinitamente lejos.
   getSkydomeFS() {
     return `#version 300 es
   precision highp float;
-  in vec3 v_position;
+  in vec3 v_ray; // x, altura, y
   out vec4 outColor;
   uniform sampler2D u_skydomeTexture;
-  
-  void main() {
-    // Calcular UV en el fragment shader para mejor interpolación
-    vec3 norm = normalize(v_position);
-    
-    float u = atan(norm.z, norm.x) / (2.0 * 3.14159265359) + 0.5;
-    //float v = asin(clamp(norm.y, -0.999, 0.999)) / 3.14159265359 + 0.5;
-    float v = (asin(clamp(norm.y, -0.999, 0.999)) / 3.14159265359 + 0.5);
-    v = v * ${this.skydome_vert_ajust} + 0.15; // mueve y estira — AJUSTABLE
 
-    //v = v * 0.6 - 0.4; // Ocupa el 60% inferior
-    vec2 texCoord = vec2(u*${this.skydome_rep_h}, v);
-    outColor = texture(u_skydomeTexture, texCoord);
+  void main() {
+    const float PI = 3.14159265359;
+    vec3 ray = normalize(v_ray);
+    float u = atan(-ray.z, ray.x) / (2.0 * PI) + 0.5;
+    float v = asin(clamp(ray.y, -1.0, 1.0)) / PI + 0.5;
+    outColor = texture(u_skydomeTexture, vec2(
+      u * ${this.glslFloat(this.skydome_rep_h)},
+      v * ${this.glslFloat(this.skydome_vert_ajust)} + 0.15 // mueve la textura: AJUSTABLE
+    ));
   }`;
   }
 
+  // El suelo es un rectángulo a pantalla completa: cada píxel lanza un rayo
+  // y busca qué casilla toca.
   getGroundVS() {
     return `#version 300 es
-    in vec2 a_position;
-    out vec2 v_texCoord;
-    void main() {
-      v_texCoord = a_position * 0.5 + 0.5;
-      gl_Position = vec4(a_position, 0.0, 1.0);
-    }`;
+  in vec2 a_position;
+  uniform vec4 u_camera;
+  uniform vec2 u_pitch; // coseno y seno
+  out vec3 v_ray; // x, altura, y
+
+  void main() {
+    gl_Position = vec4(a_position, 0.0, 1.0);
+    // Inversa de getViewProjection para un punto a profundidad 1
+    float right = a_position.x * 0.5;
+    float up = (a_position.y - 0.4) * 0.5;
+    float forward = u_pitch.x - up * u_pitch.y;
+    float cosA = cos(u_camera.w);
+    float sinA = sin(u_camera.w);
+    v_ray = vec3(
+      right * cosA - forward * sinA,
+      u_pitch.y + up * u_pitch.x,
+      right * sinA + forward * cosA
+    );
+  }`;
   }
 
   getGroundFS() {
     const waterChecks =
-      this.water_tiles.length > 0
-        ? this.water_tiles.map((tile) => `tileIndex == ${tile}u`).join(" || ")
-        : "false";
+      this.water_tiles.map((tile) => `tileIndex == ${tile}u`).join(" || ") || "false";
+    const noTile =
+      this.OUT_LIMIT_TILE !== null ? `tileIndex = ${this.OUT_LIMIT_TILE}u;` : "discard;";
 
     return `#version 300 es
   precision highp float;
   precision highp usampler2D;
-  in vec2 v_texCoord;
+  in vec3 v_ray;
   out vec4 outColor;
-  uniform sampler2D u_spritesheet;
-  uniform usampler2D u_tileMapTexture;
-  uniform vec4 u_camera;
-  uniform float u_spriteCount;
-  uniform bool u_fogEnabled;
-  uniform float u_fogStart;
-  uniform float u_fogEnd;
-  uniform vec3 u_fogColor;
+  uniform usampler2D u_tileMap;
   uniform float u_time;
-  
+  uniform float u_waterSpeed;
+  uniform float u_waterWave;
+  ${this.getTilesGLSL()}
+  ${this.getFogGLSL()}
+
   void main() {
-    float angle = u_camera.w;
-    float cosA = cos(angle);
-    float sinA = sin(angle);
-    
-    float horizon = 0.3;
-    float screenY = 1.0 - v_texCoord.y;
-    float perspective = u_camera.z / (screenY - horizon);
-    
-    if (perspective < 0.0 || perspective > ${this.MAX_RENDER_DISTANCE}.0) {
-      discard;
+    // Distancia hasta el plano del suelo
+    float depth = v_ray.y < -0.00001 ? u_camera.z / -v_ray.y : -1.0;
+    vec2 world = u_camera.xy + v_ray.xz * depth;
+    vec2 gradX = dFdx(world);
+    vec2 gradY = dFdy(world);
+    if (depth <= 0.0 || depth > ${this.glslFloat(this.MAX_RENDER_DISTANCE)}) discard;
+
+    ivec2 cell = ivec2(floor(world));
+    uint tileIndex = 0u;
+    if (cell.x >= 0 && cell.y >= 0 && cell.x < ${this.MAP_WIDTH} && cell.y < ${this.MAP_HEIGHT}) {
+      tileIndex = texelFetch(u_tileMap, cell, 0).r;
     }
-    
-    float dx = (v_texCoord.x - 0.5);
-    float worldX = u_camera.x + (cosA * dx - sinA * 1.0) * perspective;
-    float worldY = u_camera.y + (sinA * dx + cosA * 1.0) * perspective;
-    
-    int tileX = int(floor(worldX));
-    int tileY = int(floor(worldY));
-    
-    uint tileIndex;
-    if(tileX < 0 || tileY < 0 || tileX >= ${this.MAP_WIDTH} || tileY >= ${this.MAP_HEIGHT}) {
-      ${this.OUT_LIMIT_TILE !== null ? `tileIndex = ${this.OUT_LIMIT_TILE}u;` : 'discard;'}
-    } else {
-      vec2 tileTexCoord = vec2(float(tileX) + 0.5, float(tileY) + 0.5) / vec2(${this.MAP_WIDTH}.0, ${this.MAP_HEIGHT}.0);
-      tileIndex = texture(u_tileMapTexture, tileTexCoord).r;
-      if(tileIndex == 0u) {
-        ${this.OUT_LIMIT_TILE !== null ? `tileIndex = ${this.OUT_LIMIT_TILE}u;` : 'discard;'}
-      }
+    if (tileIndex == 0u) { ${noTile} }
+
+    vec2 uv = world;
+    if (${waterChecks}) {
+      uv.x += u_time * u_waterSpeed;
+      uv.y += sin(u_time * 2.0 + world.x * 3.0) * u_waterWave;
     }
-    
-    float tx = fract(worldX);
-    float ty = fract(worldY);
-    
-    bool isWater = ${waterChecks};
-    
-    if (isWater) {
-      tx += u_time * ${this.WATER_SPEED};
-      ty += sin(u_time * 2.0 + worldX * 3.0) * ${this.WATER_WAVE};
-      tx = fract(tx);
-      ty = fract(ty);
-    }
-    
-    // SOLUCIÓN: Añadir padding en UVs para evitar bleeding
-    float padding = 0.5 / 512.0; // Ajusta según resolución de tu spritesheet
-    tx = mix(padding, 1.0 - padding, tx);
-    ty = mix(padding, 1.0 - padding, ty);
-    
-    float spriteWidth = 1.0 / u_spriteCount;
-    vec2 texCoord = vec2(tx * spriteWidth, ty);
-    texCoord.x += float(tileIndex - 1u) * spriteWidth;
-    
-    vec4 baseColor = texture(u_spritesheet, texCoord);
-    
-    if (u_fogEnabled) {
-      float distance = perspective;
-      float heightFactor = 1.0 - clamp(u_camera.z / 10.0, 0.0, 1.0);
-      float enhancedFogEnd = u_fogEnd * (1.0 + heightFactor * 0.5);
-      
-      float fogFactor = clamp((enhancedFogEnd - distance) / (enhancedFogEnd - u_fogStart), 0.0, 1.0);
-      outColor = vec4(mix(u_fogColor, baseColor.rgb, fogFactor), baseColor.a);
-    } else {
-      outColor = baseColor;
-    }
+
+    // Con gradientes explícitos no aparecen líneas entre casillas
+    vec4 color = unpremultiply(
+      textureGrad(u_tiles, vec3(uv, float(tileIndex) - 1.0), gradX, gradY));
+    outColor = vec4(mix(u_fogColor, color.rgb, fogFactor(depth)), color.a);
   }`;
   }
 
-  getBillboardVS() {
-    return `#version 300 es
-  in vec2 a_offset;
-  in vec4 a_instanceData;
-  
-  out vec2 v_texCoord;
-  out float v_distance;
-  flat out float v_clipTest; // NUEVO
-  
-  uniform vec4 u_camera;
-  
-  void main() {
-    vec2 screenPos = a_instanceData.xy;
-    float size = a_instanceData.z;
-    float scale = a_instanceData.w;
-    
-    // Clip test temprano
-    v_clipTest = step(0.0, screenPos.x) * step(screenPos.x, 1.0) 
-               * step(0.0, screenPos.y) * step(screenPos.y, 1.0);
-    
-    vec2 pos = screenPos + vec2(a_offset.x, a_offset.y + 1.0) * size * scale;
-    gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
-    v_texCoord = (a_offset + 1.0) * 0.5;
-    v_distance = 1.0 / size;
-  }`;
-  }
-
-  getBillboardFS() {
-    return `#version 300 es
-  precision highp float;
-  in vec2 v_texCoord;
-  in float v_distance;
-  out vec4 outColor;
-  uniform sampler2D u_spritesheet;
-  uniform int u_spriteIndex;
-  uniform float u_spriteCount;
-  uniform bool u_fogEnabled;
-  uniform float u_fogStart;
-  uniform float u_fogEnd;
-  uniform vec3 u_fogColor;
-  
-  void main() {
-    vec2 uv = v_texCoord;
-    uv.y = 1.0 - uv.y;
-    uv.x /= u_spriteCount;
-    uv.x += float(u_spriteIndex - 1) / u_spriteCount;
-    uv = clamp(uv, 0.0, 1.0);
-
-    vec4 color = texture(u_spritesheet, uv);
-    if (color.a < 0.1) discard;
-    
-    if (u_fogEnabled) {
-      float fogFactor = clamp((u_fogEnd - v_distance) / (u_fogEnd - u_fogStart), 0.0, 1.0);
-      outColor = vec4(mix(u_fogColor, color.rgb, fogFactor), color.a);
-    } else {
-      outColor = color;
-    }
-  }`;
-  }
-
-  getBlockVS() {
-    return `#version 300 es
-  in vec3 a_position;
-  in vec2 a_texCoord;
-  in vec3 a_normal;
-  in vec4 a_instanceData;
-  
-  uniform vec4 u_camera;
-  uniform vec2 u_resolution;
-  
-  out vec2 v_texCoord;
-  out float v_depth;
-  out float v_height;
-  out vec3 v_normal;
-  out vec3 v_worldPos; // ← NUEVO para AO
-  
-  void main() {
-    vec3 instancePos = a_instanceData.xyz;
-    float height = a_instanceData.w;
-    
-    vec3 scaledPos = a_position;
-    scaledPos.y *= height;
-    
-    vec3 worldPos = scaledPos + instancePos;
-    v_worldPos = worldPos; // ← NUEVO
-    
-    float dx = worldPos.x - u_camera.x;
-    float dy = worldPos.z - u_camera.y;
-    
-    float angle = u_camera.w;
-    float cosA = cos(-angle);
-    float sinA = sin(-angle);
-    
-    float rotX = dx * cosA - dy * sinA;
-    float rotY = dx * sinA + dy * cosA;
-    
-    if (rotY < 0.5) {
-      gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
-      v_texCoord = a_texCoord;
-      v_depth = -1.0;
-      v_height = height;
-      v_normal = a_normal;
-      return;
-    }
-    
-    float horizon = 0.3;
-    float screenX = 0.5 + rotX / rotY;
-    float screenY = 1.0 - (horizon + (u_camera.z - worldPos.y) / rotY);
-    
-    gl_Position = vec4(
-      screenX * 2.0 - 1.0,
-      screenY * 2.0 - 1.0,
-      rotY / ${this.MAX_RENDER_DISTANCE}.0,
-      1.0
-    );
-    
-    float isVertical = 1.0 - abs(a_normal.y);
-    v_texCoord = vec2(a_texCoord.x, a_texCoord.y * mix(1.0, height, isVertical));
-    v_depth = rotY;
-    v_height = height;
-    v_normal = a_normal;
-  }`;
-  }
-
-  getBlockFS() {
-    return `#version 300 es
-  precision highp float;
-  in vec2 v_texCoord;
-  in float v_depth;
-  in float v_height;
-  in vec3 v_normal;
-  in vec3 v_worldPos;
-  in vec3 v_blockCenter;
-  out vec4 outColor;
-  
-  uniform sampler2D u_spritesheet;
-  uniform int u_spriteIndex;
-  uniform float u_spriteCount;
-  uniform vec3 u_lightDir;
-  uniform bool u_illumination;
-  uniform float u_ambient;
-  uniform float u_diffuse;
-  uniform bool u_fogEnabled;
-  uniform float u_fogStart;
-  uniform float u_fogEnd;
-  uniform vec3 u_fogColor;
-  uniform vec4 u_camera;
-  
-  float calculateAO() {
-    vec3 localPos = fract(v_worldPos);
-    float heightFactor = smoothstep(0.0, 0.4, localPos.y);
-    float ao = mix(0.8, 1.0, heightFactor);
-    
-    if (abs(v_normal.y) < 0.3) {
-      ao *= 0.93;
-    }
-    else if (v_normal.y > 0.9) {
-      ao = 1.0;
-    }
-    
-    return ao;
-  }
-  
-  void main() {
-    if (v_depth < 0.0) discard;
-    
-    float spriteWidth = 1.0 / u_spriteCount;
-    vec2 uv = vec2(v_texCoord.x * spriteWidth, fract(v_texCoord.y));
-    
-    // Invertir coordenada Y
-    uv.y = 1.0 - uv.y;
-    
-    uv.x += float(u_spriteIndex - 1) * spriteWidth;
-    
-    vec4 color = texture(u_spritesheet, uv);
-    if (color.a < 0.1) discard;
-    
-    vec3 finalColor = color.rgb;
-    float ao = calculateAO();
-    finalColor *= ao;
-    
-    if (u_illumination) {
-      float diffuseLight = max(dot(v_normal, u_lightDir), 0.0);
-      float lighting = u_ambient + diffuseLight * u_diffuse;
-      finalColor *= lighting;
-    }
-    
-    if (u_fogEnabled) {
-      float heightFactor = 1.0 - clamp(u_camera.z / 10.0, 0.0, 1.0);
-      float enhancedFogEnd = u_fogEnd * (1.0 + heightFactor * 0.5);
-      
-      float fogFactor = clamp((enhancedFogEnd - v_depth) / (enhancedFogEnd - u_fogStart), 0.0, 1.0);
-      finalColor = mix(u_fogColor, finalColor, fogFactor);
-    }
-    
-    outColor = vec4(finalColor, color.a);
-  }`;
-  }
+  // ============================================
+  // BUFFERS
+  // ============================================
 
   initBuffers() {
-    // Buffer para el quad del suelo y cielo
-    this.positionBuffer = this.gl.createBuffer();
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.positionBuffer);
-    this.gl.bufferData(
-      this.gl.ARRAY_BUFFER,
-      new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
-      this.gl.STATIC_DRAW
-    );
+    const gl = this.gl;
+    const { ATTRIBS } = Glitter7engine;
 
-    // Buffer para billboards
-    this.billboardBuffer = this.gl.createBuffer();
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.billboardBuffer);
-    this.gl.bufferData(
-      this.gl.ARRAY_BUFFER,
-      new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
-      this.gl.STATIC_DRAW
-    );
+    const staticBuffer = (data) => {
+      const buffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+      return buffer;
+    };
 
-    // Buffer para cubos
-    this.cubeBuffer = this.gl.createBuffer();
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.cubeBuffer);
-    this.gl.bufferData(
-      this.gl.ARRAY_BUFFER,
-      this.getCubeVertices(),
-      this.gl.STATIC_DRAW
-    );
+    this.blockInstances = new InstanceBuffer(gl, BLOCK_STRIDE);
+    this.billboardInstances = new InstanceBuffer(gl, BILLBOARD_STRIDE);
 
-    // Buffer para instancias
-    this.instanceBuffer = this.gl.createBuffer();
+    // Rectángulo -1 a 1: suelo, cielo y billboards
+    const quad = staticBuffer(new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]));
+    this.quadVAO = this._createVAO([{ buffer: quad, stride: 2, attribs: [[ATTRIBS.a_position, 2]] }]);
 
-    // Buffer para cielo
-    this.skyBuffer = this.gl.createBuffer();
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.skyBuffer);
-    this.gl.bufferData(
-      this.gl.ARRAY_BUFFER,
-      new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
-      this.gl.STATIC_DRAW
-    );
-    // buffer skydome
-    this.skydomeBuffer = this.gl.createBuffer();
-    this.skydomeIndexBuffer = this.gl.createBuffer();
-    this.createSkydomeGeometry();
+    this.billboardVAO = this._createVAO([
+      { buffer: quad, stride: 2, attribs: [[ATTRIBS.a_position, 2]] },
+      {
+        buffer: this.billboardInstances.buffer,
+        stride: BILLBOARD_STRIDE,
+        instanced: true,
+        attribs: [[ATTRIBS.a_instance, 4], [ATTRIBS.a_tile, 1]],
+      },
+    ]);
+
+    // Cubo para los bloques sueltos
+    this.blockVAO = this._createVAO([
+      {
+        buffer: staticBuffer(this.getCubeVertices()),
+        stride: 8,
+        attribs: [[ATTRIBS.a_position, 3], [ATTRIBS.a_texCoord, 2], [ATTRIBS.a_normal, 3]],
+      },
+      {
+        buffer: this.blockInstances.buffer,
+        stride: BLOCK_STRIDE,
+        instanced: true,
+        attribs: [[ATTRIBS.a_instance, 4], [ATTRIBS.a_tile, 1]],
+      },
+    ]);
+
   }
 
-  initBillboardInstancing() {
-    this.billboardInstanceBuffer = this.gl.createBuffer();
-    this.maxBillboardInstances = 1000; // Ajustable según tu escena
+  // sources: [{ buffer, stride (en floats), instanced, attribs: [[posición, tamaño], ...] }]
+  // Un tamaño de 9 es una mat3 y ocupa 3 posiciones seguidas
+  _createVAO(sources) {
+    const gl = this.gl;
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    for (const { buffer, stride, instanced, attribs } of sources) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      let offset = 0;
+      for (const [location, size] of attribs) {
+        const columns = size === 9 ? 3 : 1;
+        const columnSize = size / columns;
+        for (let c = 0; c < columns; c++) {
+          gl.enableVertexAttribArray(location + c);
+          gl.vertexAttribPointer(location + c, columnSize, gl.FLOAT, false, stride * 4, offset * 4);
+          if (instanced) gl.vertexAttribDivisor(location + c, 1);
+          offset += columnSize;
+        }
+      }
+    }
+    gl.bindVertexArray(null);
+    return vao;
   }
 
   getCubeVertices() {
@@ -932,419 +810,61 @@ mat4 rotationMatrix(vec3 rotation) {
       0, -1, 0, -0.5, 0.0, 0.5, 0, 1, 0, -1, 0,
     ]);
   }
-  createSkydomeGeometry() {
-    const vertices = [];
-    const indices = [];
-    const radius = this.SKYDOME_RADIUS;
-    const segments = this.SKYDOME_SEGMENTS;
-    const rings = Math.floor(segments / 2);
 
-    // Generar vértices (evitando los polos exactos)
-    for (let ring = 0; ring <= rings; ring++) {
-      const phi = (ring / rings) * Math.PI * 0.95; // 0.95 para evitar singularidad en polos
-      const y = radius * Math.cos(phi);
-      const ringRadius = radius * Math.sin(phi);
+  // ============================================
+  // MAPA
+  // ============================================
 
-      for (let seg = 0; seg <= segments; seg++) {
-        const theta = (seg / segments) * Math.PI * 2;
-        const x = ringRadius * Math.cos(theta);
-        const z = ringRadius * Math.sin(theta);
-
-        vertices.push(x, y, z);
-      }
-    }
-
-    // Generar índices
-    for (let ring = 0; ring < rings; ring++) {
-      for (let seg = 0; seg < segments; seg++) {
-        const current = ring * (segments + 1) + seg;
-        const next = current + segments + 1;
-
-        indices.push(current, next, current + 1);
-        indices.push(current + 1, next, next + 1);
-      }
-    }
-
-    this.skydomeVertexCount = indices.length;
-
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.skydomeBuffer);
-    this.gl.bufferData(
-      this.gl.ARRAY_BUFFER,
-      new Float32Array(vertices),
-      this.gl.STATIC_DRAW
-    );
-
-    this.gl.bindBuffer(this.gl.ELEMENT_ARRAY_BUFFER, this.skydomeIndexBuffer);
-    this.gl.bufferData(
-      this.gl.ELEMENT_ARRAY_BUFFER,
-      new Uint16Array(indices),
-      this.gl.STATIC_DRAW
-    );
-  }
-
-  initUniforms() {
-    this.uniformLocations = {
-      skydome: {
-        viewMatrix: this.gl.getUniformLocation(
-          this.skydomeProgram,
-          "u_viewMatrix"
-        ),
-        projMatrix: this.gl.getUniformLocation(
-          this.skydomeProgram,
-          "u_projMatrix"
-        ),
-        skydomeTexture: this.gl.getUniformLocation(
-          this.skydomeProgram,
-          "u_skydomeTexture"
-        ),
-      },
-      ground: {
-        time: this.gl.getUniformLocation(this.program, "u_time"),
-        spriteCount: this.gl.getUniformLocation(this.program, "u_spriteCount"),
-        camera: this.gl.getUniformLocation(this.program, "u_camera"),
-        tileMapTexture: this.gl.getUniformLocation(
-          this.program,
-          "u_tileMapTexture"
-        ),
-        spritesheet: this.gl.getUniformLocation(this.program, "u_spritesheet"),
-        fogEnabled: this.gl.getUniformLocation(this.program, "u_fogEnabled"),
-        fogStart: this.gl.getUniformLocation(this.program, "u_fogStart"),
-        fogEnd: this.gl.getUniformLocation(this.program, "u_fogEnd"),
-        fogColor: this.gl.getUniformLocation(this.program, "u_fogColor"),
-      },
-      billboard: {
-        spriteIndex: this.gl.getUniformLocation(
-          this.billboardProgram,
-          "u_spriteIndex"
-        ),
-        spriteCount: this.gl.getUniformLocation(
-          this.billboardProgram,
-          "u_spriteCount"
-        ),
-        spritesheet: this.gl.getUniformLocation(
-          this.billboardProgram,
-          "u_spritesheet"
-        ),
-        fogEnabled: this.gl.getUniformLocation(
-          this.billboardProgram,
-          "u_fogEnabled"
-        ),
-        fogStart: this.gl.getUniformLocation(
-          this.billboardProgram,
-          "u_fogStart"
-        ),
-        fogEnd: this.gl.getUniformLocation(this.billboardProgram, "u_fogEnd"),
-        fogColor: this.gl.getUniformLocation(
-          this.billboardProgram,
-          "u_fogColor"
-        ),
-        // ← ELIMINAR: screenPos, size, scale, distance (ya no se usan)
-      },
-
-      block: {
-        camera: this.gl.getUniformLocation(this.blockProgram, "u_camera"),
-        resolution: this.gl.getUniformLocation(
-          this.blockProgram,
-          "u_resolution"
-        ),
-        spriteIndex: this.gl.getUniformLocation(
-          this.blockProgram,
-          "u_spriteIndex"
-        ),
-        spriteCount: this.gl.getUniformLocation(
-          this.blockProgram,
-          "u_spriteCount"
-        ),
-        spritesheet: this.gl.getUniformLocation(
-          this.blockProgram,
-          "u_spritesheet"
-        ),
-        lightDir: this.gl.getUniformLocation(this.blockProgram, "u_lightDir"),
-        illumination: this.gl.getUniformLocation(
-          this.blockProgram,
-          "u_illumination"
-        ),
-        ambient: this.gl.getUniformLocation(this.blockProgram, "u_ambient"),
-        diffuse: this.gl.getUniformLocation(this.blockProgram, "u_diffuse"),
-        fogEnabled: this.gl.getUniformLocation(
-          this.blockProgram,
-          "u_fogEnabled"
-        ),
-        fogStart: this.gl.getUniformLocation(this.blockProgram, "u_fogStart"),
-        fogEnd: this.gl.getUniformLocation(this.blockProgram, "u_fogEnd"),
-        fogColor: this.gl.getUniformLocation(this.blockProgram, "u_fogColor"),
-      },
-      sky: {
-        color1: this.gl.getUniformLocation(this.skyProgram, "u_color1"),
-        color2: this.gl.getUniformLocation(this.skyProgram, "u_color2"),
-      },
-      model: {
-        camera: this.gl.getUniformLocation(this.modelProgram, "u_camera"),
-        resolution: this.gl.getUniformLocation(
-          this.modelProgram,
-          "u_resolution"
-        ),
-        modelPos: this.gl.getUniformLocation(this.modelProgram, "u_modelPos"),
-        modelScale: this.gl.getUniformLocation(
-          this.modelProgram,
-          "u_modelScale"
-        ),
-        modelRotation: this.gl.getUniformLocation(
-          this.modelProgram,
-          "u_modelRotation"
-        ),
-        spriteIndex: this.gl.getUniformLocation(
-          this.modelProgram,
-          "u_spriteIndex"
-        ),
-        spriteCount: this.gl.getUniformLocation(
-          this.modelProgram,
-          "u_spriteCount"
-        ),
-        spritesheet: this.gl.getUniformLocation(
-          this.modelProgram,
-          "u_spritesheet"
-        ),
-        lightDir: this.gl.getUniformLocation(this.modelProgram, "u_lightDir"),
-        illumination: this.gl.getUniformLocation(
-          this.modelProgram,
-          "u_illumination"
-        ),
-        ambient: this.gl.getUniformLocation(this.modelProgram, "u_ambient"),
-        diffuse: this.gl.getUniformLocation(this.modelProgram, "u_diffuse"),
-        fogEnabled: this.gl.getUniformLocation(
-          this.modelProgram,
-          "u_fogEnabled"
-        ),
-        fogStart: this.gl.getUniformLocation(this.modelProgram, "u_fogStart"),
-        fogEnd: this.gl.getUniformLocation(this.modelProgram, "u_fogEnd"),
-        fogColor: this.gl.getUniformLocation(this.modelProgram, "u_fogColor"),
-        tileRepeat: this.gl.getUniformLocation(this.modelProgram, "u_tileRepeat"),
-        tileScale:  this.gl.getUniformLocation(this.modelProgram, "u_tileScale"),
-
-      },
-    };
-
-    this.attribLocations = {
-      skydome: {
-        position: this.gl.getAttribLocation(this.skydomeProgram, "a_position"),
-      },
-
-      ground: {
-        position: this.gl.getAttribLocation(this.program, "a_position"),
-      },
-      billboard: {
-        offset: this.gl.getAttribLocation(this.billboardProgram, "a_offset"),
-        instanceData: this.gl.getAttribLocation(
-          this.billboardProgram,
-          "a_instanceData"
-        ), // ← AÑADIR
-      },
-      block: {
-        position: this.gl.getAttribLocation(this.blockProgram, "a_position"),
-        texCoord: this.gl.getAttribLocation(this.blockProgram, "a_texCoord"),
-        normal: this.gl.getAttribLocation(this.blockProgram, "a_normal"),
-        instanceData: this.gl.getAttribLocation(
-          this.blockProgram,
-          "a_instanceData"
-        ),
-      },
-      sky: {
-        position: this.gl.getAttribLocation(this.skyProgram, "a_position"),
-      },
-      model: {
-        position: this.gl.getAttribLocation(this.modelProgram, "a_position"),
-        texCoord: this.gl.getAttribLocation(this.modelProgram, "a_texCoord"),
-        normal: this.gl.getAttribLocation(this.modelProgram, "a_normal"),
-      },
-    };
-  }
-
-  // Cargar imagen del spritesheet
-  loadSpritesheet(imageSource) {
-    return new Promise((resolve, reject) => {
-      const image = new Image();
-
-      image.onload = () => {
-        this.tile_items_size = Math.floor(image.width / this.TILE_SIZE);
-        this.gl.pixelStorei(this.gl.UNPACK_FLIP_Y_WEBGL, false);
-        this.gl.bindTexture(this.gl.TEXTURE_2D, this.spriteTexture);
-        this.gl.texImage2D(
-          this.gl.TEXTURE_2D,
-          0,
-          this.gl.RGBA,
-          this.gl.RGBA,
-          this.gl.UNSIGNED_BYTE,
-          image
-        );
-        this.gl.texParameteri(
-          this.gl.TEXTURE_2D,
-          this.gl.TEXTURE_MIN_FILTER,
-          this.gl.NEAREST
-        );
-        this.gl.texParameteri(
-          this.gl.TEXTURE_2D,
-          this.gl.TEXTURE_MAG_FILTER,
-          this.gl.NEAREST
-        );
-
-        //this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_MIN_FILTER, this.gl.LINEAR_MIPMAP_LINEAR); // Mejor calidad
-        //this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_MAG_FILTER, this.gl.LINEAR); // Suaviza al acercar
-
-        // this.gl.generateMipmap(this.gl.TEXTURE_2D); // Genera mipmaps para distancias
-
-        resolve();
-      };
-
-      image.onerror = () => reject(new Error("Error al cargar spritesheet"));
-      image.src = imageSource;
-    });
-  }
-  loadSkydomeTexture(imageSource) {
-    return new Promise((resolve, reject) => {
-      const image = new Image();
-
-      image.onload = () => {
-        this.gl.bindTexture(this.gl.TEXTURE_2D, this.skydomeTexture);
-        this.gl.texImage2D(
-          this.gl.TEXTURE_2D,
-          0,
-          this.gl.RGBA,
-          this.gl.RGBA,
-          this.gl.UNSIGNED_BYTE,
-          image
-        );
-        this.gl.generateMipmap(this.gl.TEXTURE_2D);
-        resolve();
-      };
-
-      image.onerror = () =>
-        reject(new Error("Error al cargar textura del skydome"));
-      image.src = imageSource;
-    });
-  }
-
-  // Actualizar el tilemap
+  // Actualizar el tilemap (escrito igual que en la configuración)
   setTileMap(tileMap) {
-    this.tileMap = tileMap;
+    this.tileMap = this.flipMapX(tileMap);
     this.updateTileMapTexture();
+    this.invalidateTerrain();
   }
 
+  setHeightMap(heightMap) {
+    this.heightMap = heightMap ? this.flipMapX(heightMap) : null;
+    this.updateTileMapTexture();
+    this.invalidateTerrain();
+  }
+
+  // Obliga a reconstruir el terreno. Hace falta si se cambian a mano
+  // this.tileMap, this.heightMap o la configuración de los tiles.
+  invalidateTerrain() {
+    for (const chunk of this.chunks.values()) {
+      if (chunk.vao) {
+        this.gl.deleteVertexArray(chunk.vao);
+        this.gl.deleteBuffer(chunk.buffer);
+      }
+    }
+    this.chunks.clear();
+    this._solidHeights = new Float32Array(this.MAP_WIDTH * this.MAP_HEIGHT).fill(-1);
+    this._terrainRampEnabled = this.RAMP_ENABLED;
+  }
+
+  // Tiles que se ven a ras de suelo (0 = nada, lo tapa un bloque)
   updateTileMapTexture() {
-    if (!this.tileMap) return;
-
+    const gl = this.gl;
     const data = new Uint8Array(this.MAP_WIDTH * this.MAP_HEIGHT);
-    for (let i = 0; i < this.tileMap.length; i++) {
+    for (let i = 0; i < data.length; i++) {
       const tile = this.tileMap[i];
-      const heightMapValue = this.heightMap ? this.heightMap[i] || 0.0 : 0.0;
+      const raised = this.heightMap ? this.heightMap[i] > 0 : false;
 
-      // Si es un billboard, poner el tile de suelo correspondiente
-      if (this.isBillboard(tile)) {
-        // Si hay altura, no renderizar suelo (se renderiza como bloque)
-        if (heightMapValue > 0) {
-          data[i] = 0; // Transparente
-        } else {
-          data[i] =
-            this.billboard_ground_tiles[tile] || this.DEFAULT_BILLBOARD_GROUND;
-        }
-      }
-      // ✅ AÑADIR: Manejo de modelos 3D
-      else if (this.isModel3D(tile)) {
-        // Los modelos 3D usan groundTile de su configuración
-        const config = this.getModel3DConfig(tile);
-        data[i] = config.groundTile || 0;
-      } else if (this.isBlock(tile)) {
-        // Los bloques no se renderizan en el suelo
-        data[i] = 0;
-      } else {
-        // Tile de suelo normal
-        // Si tiene altura en heightMap, no renderizar en suelo (se convierte en bloque)
-        if (heightMapValue > 0) {
-          data[i] = 0;
-        } else {
-          data[i] = tile;
-        }
-      }
+      if (this.isModel3D(tile)) data[i] = this.getModel3DConfig(tile).groundTile || 0;
+      else if (raised) data[i] = 0;
+      else if (this.isBillboard(tile)) data[i] = this.getBillboardGround(tile);
+      else if (this.isBlock(tile)) data[i] = 0;
+      else data[i] = tile;
     }
 
-    this.gl.pixelStorei(this.gl.UNPACK_FLIP_Y_WEBGL, false);
-    this.gl.bindTexture(this.gl.TEXTURE_2D, this.tileMapTexture);
-    this.gl.texImage2D(
-      this.gl.TEXTURE_2D,
-      0,
-      this.gl.R8UI,
-      this.MAP_WIDTH,
-      this.MAP_HEIGHT,
-      0,
-      this.gl.RED_INTEGER,
-      this.gl.UNSIGNED_BYTE,
-      data
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.bindTexture(gl.TEXTURE_2D, this.tileMapTexture);
+    gl.texImage2D(
+      gl.TEXTURE_2D, 0, gl.R8UI, this.MAP_WIDTH, this.MAP_HEIGHT, 0,
+      gl.RED_INTEGER, gl.UNSIGNED_BYTE, data
     );
-    this.gl.pixelStorei(this.gl.UNPACK_FLIP_Y_WEBGL, true);
-  }
-
-  // Frustum culling
-  updateTrigCache(camera) {
-    if (this.cameraAngleCache !== camera.angle) {
-      this.cameraAngleCache = camera.angle;
-      this.cachedCosA = Math.cos(-camera.angle);
-      this.cachedSinA = Math.sin(-camera.angle);
-    }
-  }
-
-  // Proyección
-  projectToScreen(worldX, worldY, camera) {
-    const dx = worldX - camera.x;
-    const dy = worldY - camera.y;
-
-    const rotX = dx * this.cachedCosA - dy * this.cachedSinA;
-    const rotY = dx * this.cachedSinA + dy * this.cachedCosA;
-
-    const horizon = 0.3;
-    const invRotY = 1.0 / (rotY - 0.001);
-    const perspective = camera.z * invRotY;
-
-    const screenX = 0.5 + rotX * invRotY;
-    const screenY = 1.0 - (horizon + perspective);
-
-    return {
-      visible:
-        rotY > -3 &&
-        screenX >= -3 &&
-        screenX <= 1 &&
-        screenY >= -3 &&
-        screenY <= 1,
-      x: screenX,
-      y: screenY,
-      size: invRotY,
-    };
-  }
-
-  projectToScreenWithHeight(worldX, worldY, height, camera) {
-    const dx = worldX - camera.x;
-    const dy = worldY - camera.y;
-
-    const rotX = dx * this.cachedCosA - dy * this.cachedSinA;
-    const rotY = dx * this.cachedSinA + dy * this.cachedCosA;
-
-    const horizon = 0.3;
-    const invRotY = 1.0 / (rotY - 0.001);
-    const perspective = (camera.z - height) * invRotY;
-
-    const screenX = 0.5 + rotX * invRotY;
-    const screenY = 1.0 - (horizon + perspective);
-
-    return {
-      visible:
-        rotY > 0.01 &&
-        screenX >= 0 &&
-        screenX <= 1 &&
-        screenY >= -3 &&
-        screenY <= 1,
-      x: screenX,
-      y: screenY,
-      size: invRotY,
-    };
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
   }
 
   isBillboard(n) {
@@ -1354,6 +874,7 @@ mat4 rotationMatrix(vec3 rotation) {
   isBlock(n) {
     return this.block_tiles_set.has(n);
   }
+
   isRotatableBillboard(n) {
     return this.rotatable_billboards_set.has(n);
   }
@@ -1362,7 +883,11 @@ mat4 rotationMatrix(vec3 rotation) {
     return this.model3d_tiles_set.has(n);
   }
 
-getModel3DConfig(tile) {
+  getBillboardGround(tile) {
+    return this.billboard_ground_tiles[tile] || this.DEFAULT_BILLBOARD_GROUND;
+  }
+
+  getModel3DConfig(tile) {
     return (
       this.model3d_config[tile] || {
         modelName: "default",
@@ -1425,1290 +950,738 @@ getModel3DConfig(tile) {
     return baseTile + spriteOffset;
   }
 
-  collectRenderableObjects(camera, independentObjects = []) {
-    this.objectCount = 0;
-    const camX = camera.x;
-    const camY = camera.y;
-    const maxDistSq = this.MAX_RENDER_DISTANCE * this.MAX_RENDER_DISTANCE;
+  // ============================================
+  // CONTENIDO DE CADA CASILLA
+  // ============================================
 
-    const maxDist = this.MAX_RENDER_DISTANCE;
-    const minX = Math.max(this.OUT_LIMIT_TILE !== null ? -Infinity : 0, Math.floor(camX - maxDist));
-    const maxX = Math.min(this.OUT_LIMIT_TILE !== null ? Infinity : this.MAP_WIDTH - 1, Math.ceil(camX + maxDist));
-    const minY = Math.max(this.OUT_LIMIT_TILE !== null ? -Infinity : 0, Math.floor(camY - maxDist));
-    const maxY = Math.min(this.OUT_LIMIT_TILE !== null ? Infinity : this.MAP_HEIGHT - 1, Math.ceil(camY + maxDist));
+  isInsideMap(x, y) {
+    return x >= 0 && y >= 0 && x < this.MAP_WIDTH && y < this.MAP_HEIGHT;
+  }
 
-    const billboardCache = new Map();
+  // Todo lo que hay en una casilla: bloques, rampas, modelos y billboards.
+  // En todos x, z son la posición en el mapa e y la altura.
+  getCellObjects(mapX, mapY) {
+    const inside = this.isInsideMap(mapX, mapY);
+    const tile = inside ? this.tileMap[mapY * this.MAP_WIDTH + mapX] : this.OUT_LIMIT_TILE;
+    const objects = [];
+    if (!tile) return objects;
 
-    if (this.tileMap) {
-      for (let mapY = minY; mapY <= maxY; mapY++) {
-        for (let mapX = minX; mapX <= maxX; mapX++) {
-          const outOfBounds = mapX < 0 || mapY < 0 || mapX >= this.MAP_WIDTH || mapY >= this.MAP_HEIGHT;
-          let tile;
-          if (outOfBounds) {
-            if (this.OUT_LIMIT_TILE === null) continue;
-            tile = this.OUT_LIMIT_TILE;
-          } else {
-            const i = mapY * this.MAP_WIDTH + mapX;
-            tile = this.tileMap[i];
-            if (tile === 0) continue;
-          }
+    const height = this.getHeightAt(mapX, mapY);
+    const x = mapX + 0.5;
+    const z = mapY + 0.5;
 
-          const worldX = mapX + 0.5;
-          const worldY = mapY + 0.5;
-          const dx = worldX - camX;
-          const dy = worldY - camY;
+    if (this.isModel3D(tile)) {
+      const config = this.getModel3DConfig(tile);
+      const modelHeight = config.height !== undefined ? config.height : height;
+      const offset = config.offset || { x: 0, y: 0, z: 0 };
 
-          // 1. Descartar lo que está detrás (barato, sin multiplicaciones)
-          const rotY = dx * this.cachedSinA + dy * this.cachedCosA;
-          if (rotY < 0.1) continue;
+      let y = 0;
+      if (config.groundTile && modelHeight > 0) {
+        y = this._pushColumn(objects, mapX, mapY, modelHeight, config.groundTile);
+      }
+      objects.push({
+        type: "model3d",
+        modelName: config.modelName,
+        x: x + offset.x,
+        y: y + offset.y,
+        z: z + offset.z,
+        tile,
+        scale: config.scale || 1.0,
+        rotation: config.rotation,
+        tileRepeat: config.tileRepeat,
+        tileScale: config.tileScale,
+      });
+    } else if (this.isBillboard(tile)) {
+      const groundTile = this.getBillboardGround(tile);
+      let y = height;
+      if (groundTile && height > 0) {
+        y = this._pushColumn(objects, mapX, mapY, height, groundTile);
+        if (y === height && this.isBlock(groundTile)) y += this.tile_heights[groundTile] || 0;
+      }
+      objects.push({
+        type: "billboard",
+        x,
+        y,
+        z,
+        tile,
+        scale: this.billboard_scales[tile] || 1.0,
+      });
+    } else if (height > 0) {
+      this._pushColumn(objects, mapX, mapY, height, tile);
+    } else if (this.isBlock(tile)) {
+      objects.push({ type: "block", x, y: 0, z, tile, height: this.tile_heights[tile] || 1.0 });
+    }
+    return objects;
+  }
 
-          // 2. Descartar fuera del frustum lateral
-          const rotX = dx * this.cachedCosA - dy * this.cachedSinA;
-          const screenX = 0.5 + rotX / rotY;
-          if (screenX < -this.FRUSTUM_MARGIN || screenX > 1.0 + this.FRUSTUM_MARGIN)
-            continue;
+  // Añade el bloque o la rampa que llega hasta esa altura.
+  // Devuelve la altura en el centro de la casilla.
+  _pushColumn(objects, mapX, mapY, height, tile) {
+    const x = mapX + 0.5;
+    const z = mapY + 0.5;
+    const rampInfo = this.RAMP_ENABLED ? this.getRampType(mapX, mapY, height) : null;
 
-          // 3. Descartar por distancia (más caro, solo si pasó los anteriores)
-          const distSq = dx * dx + dy * dy;
-          if (distSq > maxDistSq) continue;
+    if (!rampInfo || rampInfo.type === this.RAMP_TYPES.NONE) {
+      objects.push({ type: "block", x, y: 0, z, tile, height });
+      return height;
+    }
 
-          const heightMapValue = (!outOfBounds && this.heightMap)
-            ? this.heightMap[mapY * this.MAP_WIDTH + mapX] || 0.0
-            : 0.0;
+    const baseHeight = height - 1;
+    if (baseHeight > 0) {
+      objects.push({ type: "block", x, y: 0, z, tile, height: baseHeight, covered: true });
+    }
+    objects.push({ type: "ramp", x, y: baseHeight, z, tile, rampInfo });
+    return baseHeight + this.getRampHeight(rampInfo, 0.5, 0.5);
+  }
 
-          // Procesar modelos 3D
-          if (this.isModel3D(tile)) {
-            const config = this.getModel3DConfig(tile);
-            const modelHeight =
-              config.height !== undefined ? config.height : heightMapValue;
-            const offset = config.offset || { x: 0, y: 0, z: 0 };
-            const groundTile = config.groundTile || 0;
+  // Altura del terreno tal y como se dibuja, con rampas, en coordenadas del motor
+  getSurfaceHeight(x, y) {
+    const mapX = Math.floor(x);
+    const mapY = Math.floor(y);
+    if (!this.isInsideMap(mapX, mapY)) return 0;
+    let surface = 0;
+    for (const obj of this.getCellObjects(mapX, mapY)) {
+      if (obj.type === "block") surface = Math.max(surface, obj.y + obj.height);
+      else if (obj.type === "ramp") {
+        surface = Math.max(surface, obj.y + this.getRampHeight(obj.rampInfo, x - mapX, y - mapY));
+      }
+    }
+    return surface;
+  }
 
-            if (groundTile !== 0 && modelHeight > 0) {
-              // Verificar si necesita rampa en el TOPE de la columna
-              if (this.RAMP_ENABLED) {
-                const rampInfo = this.getRampType(mapX, mapY, modelHeight);
+  // Hasta qué altura la casilla es un bloque macizo sin transparencias.
+  // Lo que queda por debajo en las casillas vecinas no se ve.
+  _getSolidHeight(mapX, mapY) {
+    if (!this.isInsideMap(mapX, mapY)) return 0;
+    const index = mapY * this.MAP_WIDTH + mapX;
+    if (this._solidHeights[index] < 0) {
+      let solid = 0;
+      for (const obj of this.getCellObjects(mapX, mapY)) {
+        if (obj.type === "block" && this.opaqueTiles.has(obj.tile)) {
+          solid = Math.max(solid, obj.height);
+        }
+      }
+      this._solidHeights[index] = solid;
+    }
+    return this._solidHeights[index];
+  }
 
-                if (rampInfo.type !== this.RAMP_TYPES.NONE) {
-                  const neighbors = this.getNeighborHeights(mapX, mapY);
-                  const baseHeight = Math.min(
-                    neighbors.north,
-                    neighbors.east,
-                    neighbors.south,
-                    neighbors.west
-                  );
-                  
+  // ============================================
+  // TERRENO POR TROZOS
+  // ============================================
 
-                  if (modelHeight - baseHeight === 1) {
-                    // Crear bloques base (desde 0 hasta baseHeight)
-                    if (baseHeight > 0) {
-                      this._pushObject({
-                        type: "block",
-                        x: worldX,
-                        y: 0.0,
-                        z: worldY,
-                        tile: groundTile,
-                        dist: distSq,
-                        customHeight: baseHeight,
-                      });
-                    }
+  _getChunk(chunkX, chunkY) {
+    const key = chunkY * 65536 + chunkX;
+    let chunk = this.chunks.get(key);
+    if (!chunk) {
+      chunk = this._buildChunk(chunkX, chunkY);
+      this.chunks.set(key, chunk);
+    }
+    return chunk;
+  }
 
-                    // Crear rampa en el tope
-                    this._pushObject({
-                      type: "ramp",
-                      x: worldX,
-                      y: baseHeight,
-                      z: worldY,
-                      tile: groundTile,
-                      dist: distSq,
-                      rampInfo: rampInfo,
-                      baseHeight: baseHeight,
-                      targetHeight: modelHeight,
-                    });
+  // La geometría de 16x16 casillas se calcula una vez y se dibuja de golpe
+  _buildChunk(chunkX, chunkY) {
+    const gl = this.gl;
+    const { ATTRIBS } = Glitter7engine;
+    const verts = [];
+    const models = [];
+    const billboards = [];
+    const x0 = chunkX * CHUNK_SIZE;
+    const y0 = chunkY * CHUNK_SIZE;
 
-                    // Añadir el modelo DESPUÉS de la rampa
-                    this._pushObject({
-                      type: "model3d",
-                      modelName: config.modelName,
-                      x: worldX + offset.x,
-                      y: modelHeight + offset.y,
-                      z: worldY + offset.z,
-                      tile: tile,
-                      scale: config.scale || 1.0,
-                      rotation: config.rotation || { x: 0, y: 0, z: 0 },
-                      dist: distSq,
-                    });
+    for (let y = y0; y < Math.min(y0 + CHUNK_SIZE, this.MAP_HEIGHT); y++) {
+      for (let x = x0; x < Math.min(x0 + CHUNK_SIZE, this.MAP_WIDTH); x++) {
+        for (const obj of this.getCellObjects(x, y)) {
+          if (obj.type === "block") this._bakeBlock(verts, obj, x, y);
+          else if (obj.type === "ramp") this._bakeRamp(verts, obj, x, y);
+          else if (obj.type === "model3d") models.push(obj);
+          else billboards.push(obj);
+        }
+      }
+    }
 
-                    continue;
-                  }
-                }
-              }
+    const chunk = { models, billboards, vao: null, buffer: null, vertexCount: 0 };
+    if (verts.length) {
+      chunk.buffer = gl.createBuffer();
+      chunk.vertexCount = verts.length / TERRAIN_STRIDE;
+      gl.bindBuffer(gl.ARRAY_BUFFER, chunk.buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+      chunk.vao = this._createVAO([
+        {
+          buffer: chunk.buffer,
+          stride: TERRAIN_STRIDE,
+          attribs: [
+            [ATTRIBS.a_position, 3],
+            [ATTRIBS.a_texCoord, 2],
+            [ATTRIBS.a_normal, 3],
+            [ATTRIBS.a_tile, 1],
+          ],
+        },
+      ]);
+    }
+    return chunk;
+  }
 
-              // Si no es rampa, crear bloque completo desde 0 hasta modelHeight
-              this._pushObject({
-                type: "block",
-                x: worldX,
-                y: 0.0,
-                z: worldY,
-                tile: groundTile,
-                dist: distSq,
-                customHeight: modelHeight,
-              });
+  _bakeBlock(verts, { x, y, z, tile, height, covered }, mapX, mapY) {
+    const top = y + height;
+    const quad = (a, b, c, d, nx, ny, nz) => {
+      for (const p of [a, b, c, a, c, d]) verts.push(...p, nx, ny, nz, tile);
+    };
+    const [l, r, n, s] = [x - 0.5, x + 0.5, z - 0.5, z + 0.5];
 
-              // Añadir el modelo EN LA ALTURA CORRECTA
-              this._pushObject({
-                type: "model3d",
-                modelName: config.modelName,
-                x: worldX + offset.x,
-                y: modelHeight + offset.y,
-                z: worldY + offset.z,
-                tile: tile,
-                scale: config.scale || 1.0,
-                rotation: config.rotation || { x: 0, y: 0, z: 0 },
-                dist: distSq,
-              });
-            } else {
-              // Si NO hay altura, modelo al nivel del suelo
-              this._pushObject({
-                type: "model3d",
-                modelName: config.modelName,
-                x: worldX + offset.x,
-                y: offset.y,
-                z: worldY + offset.z,
-                tile: tile,
-                scale: config.scale || 1.0,
-                rotation: config.rotation || { x: 0, y: 0, z: 0 },
-                dist: distSq,
-              });
-            }
+    if (!covered) {
+      quad([l, top, s, 0, 0], [r, top, s, 1, 0], [r, top, n, 1, 1], [l, top, n, 0, 1], 0, 1, 0);
+    }
+    // Cada lateral empieza donde termina el bloque vecino
+    const wall = (dx, dz, ax, az, au, bx, bz, bu) => {
+      const bottom = Math.max(y, this._getSolidHeight(mapX + dx, mapY + dz));
+      if (bottom >= top) return;
+      const [v0, v1] = [bottom - y, height];
+      quad(
+        [ax, bottom, az, au, v0], [bx, bottom, bz, bu, v0],
+        [bx, top, bz, bu, v1], [ax, top, az, au, v1], dx, 0, dz
+      );
+    };
+    wall(0, 1, l, s, 0, r, s, 1);
+    wall(0, -1, r, n, 1, l, n, 0);
+    wall(-1, 0, l, n, 0, l, s, 1);
+    wall(1, 0, r, s, 0, r, n, 1);
+  }
 
-            continue;
-          }
+  _bakeRamp(verts, { x, y, z, tile, rampInfo }, mapX, mapY) {
+    const v = this.getRampVertices(rampInfo);
+    for (let t = 0; t < v.length; t += 24) {
+      const isWall = v[t + 6] === 0;
+      if (isWall && this._getSolidHeight(mapX + v[t + 5], mapY + v[t + 7]) >= y + 1) continue;
+      for (let i = t; i < t + 24; i += 8) {
+        verts.push(x + v[i], y + v[i + 1], z + v[i + 2]);
+        verts.push(v[i + 3], v[i + 4], v[i + 5], v[i + 6], v[i + 7], tile);
+      }
+    }
+  }
 
-          // Procesar billboards
-          if (this.isBillboard(tile)) {
-            const groundElevation = heightMapValue;
-            const groundTile =
-              this.billboard_ground_tiles[tile] ||
-              this.DEFAULT_BILLBOARD_GROUND;
+  // ============================================
+  // RAMPAS
+  // ============================================
 
-            let groundIsRamp = false;
-            let finalGroundHeight = groundElevation;
+  getRampType(x, y, currentHeight) {
+    const diff = (dx, dy) => this.getHeightAt(x + dx, y + dy) - currentHeight;
+    const isLow = (dx, dy) => diff(dx, dy) === -1;
 
-            if (this.RAMP_ENABLED && groundElevation > 0 && groundTile !== 0) {
-              const rampInfo = this.getRampType(mapX, mapY, groundElevation);
+    const north = isLow(0, -1);
+    const east = isLow(1, 0);
+    const south = isLow(0, 1);
+    const west = isLow(-1, 0);
 
-              if (rampInfo.type !== this.RAMP_TYPES.NONE) {
-                const neighbors = this.getNeighborHeights(mapX, mapY);
-                const baseHeight = Math.min(
-                  neighbors.north,
-                  neighbors.east,
-                  neighbors.south,
-                  neighbors.west
-                );
+    let corners = {
+      nw: north || west || isLow(-1, -1) ? 0 : 1,
+      ne: north || east || isLow(1, -1) ? 0 : 1,
+      se: south || east || isLow(1, 1) ? 0 : 1,
+      sw: south || west || isLow(-1, 1) ? 0 : 1,
+    };
 
-                const targetHeight = groundElevation;
-                if (targetHeight - baseHeight === 1) {
-                  if (baseHeight > 0) {
-                    this._pushObject({
-                      type: "block",
-                      x: worldX,
-                      y: 0.0,
-                      z: worldY,
-                      tile: groundTile,
-                      dist: distSq,
-                      customHeight: baseHeight,
-                    });
-                  }
+    // Rampa de paso: un lado baja 1 y el opuesto sube 1. Sube recta aunque
+    // los laterales también bajen, para no dejar un escalón en el camino.
+    const toNorth = south && diff(0, -1) === 1;
+    const toSouth = north && diff(0, 1) === 1;
+    const toEast = west && diff(1, 0) === 1;
+    const toWest = east && diff(-1, 0) === 1;
+    if ((toNorth || toSouth) !== (toEast || toWest)) {
+      corners = {
+        nw: toNorth || toWest ? 1 : 0,
+        ne: toNorth || toEast ? 1 : 0,
+        se: toSouth || toEast ? 1 : 0,
+        sw: toSouth || toWest ? 1 : 0,
+      };
+    }
 
-                  this._pushObject({
-                    type: "ramp",
-                    x: worldX,
-                    y: baseHeight,
-                    z: worldY,
-                    tile: groundTile,
-                    dist: distSq,
-                    rampInfo: rampInfo,
-                    baseHeight: baseHeight,
-                    targetHeight: groundElevation,
-                  });
-                  groundIsRamp = true;
-                  finalGroundHeight = groundElevation;
-                }
-              }
-            }
+    // Las 4 bajas: no cabe la pendiente completa (pasillos de 1 de ancho).
+    // Se sube hacia los lados que no bajan, si los hay.
+    if (corners.nw + corners.ne + corners.se + corners.sw === 0) {
+      const lowCount = north + east + south + west;
+      if (lowCount === 1) {
+        corners = {
+          nw: north || west ? 0 : 1,
+          ne: north || east ? 0 : 1,
+          se: south || east ? 0 : 1,
+          sw: south || west ? 0 : 1,
+        };
+      } else if (lowCount === 2 || lowCount === 3) {
+        corners = {
+          nw: north && west ? 0 : 1,
+          ne: north && east ? 0 : 1,
+          se: south && east ? 0 : 1,
+          sw: south && west ? 0 : 1,
+        };
+      }
+    }
 
-            if (!groundIsRamp && groundElevation > 0 && groundTile !== 0) {
-              this._pushObject({
-                type: "block",
-                x: worldX,
-                y: 0.0,
-                z: worldY,
-                tile: groundTile,
-                dist: distSq,
-                customHeight: groundElevation,
-              });
-              const blockHeight = this.isBlock(groundTile)
-                ? this.tile_heights[groundTile] || 0.0
-                : 0.0;
-              finalGroundHeight = groundElevation + blockHeight;
-            }
+    const { nw, ne, se, sw } = corners;
+    const highCount = nw + ne + se + sw;
 
-            const proj = this.projectToScreenWithHeight(
-              worldX,
-              worldY,
-              finalGroundHeight,
-              camera
-            );
-            if (proj.size < BILLBOARD_MINIM_SIZE) continue;
+    let type = this.RAMP_TYPES.NONE;
+    if (highCount === 1) type = this.RAMP_TYPES.OUTER_CORNER;
+    else if (highCount === 3) type = this.RAMP_TYPES.INNER_CORNER;
+    else if (highCount === 2)
+      type = nw === se ? this.RAMP_TYPES.DIAGONAL : this.RAMP_TYPES.STRAIGHT;
 
-            if (proj.visible) {
-              let finalTile = tile;
-              if (this.isRotatableBillboard(tile)) {
-                const cacheKey = `${tile}_${Math.floor(camera.angle * 100)}`;
-                if (!billboardCache.has(cacheKey)) {
-                  billboardCache.set(
-                    cacheKey,
-                    this.getRotatedBillboardSprite(
-                      tile,
-                      camera.angle,
-                      worldX,
-                      worldY,
-                      null
-                    )
-                  );
-                }
-                finalTile = billboardCache.get(cacheKey);
-              }
+    return { type, corners };
+  }
 
-              const scale = this.billboard_scales[tile] || 1.0;
+  getHeightAt(x, y) {
+    if (!this.heightMap || x < 0 || y < 0 || x >= this.MAP_WIDTH || y >= this.MAP_HEIGHT)
+      return 0;
+    return this.heightMap[y * this.MAP_WIDTH + x] || 0;
+  }
 
-              this._pushObject({
-                type: "billboard",
-                x: worldX,
-                y: worldY,
-                tile: finalTile,
-                dist: distSq,
-                proj,
-                scale: scale,
-              });
-            }
-          }
-          // Procesar bloques
-          else if (this.isBlock(tile)) {
-            if (this.RAMP_ENABLED && heightMapValue > 0) {
-              const rampInfo = this.getRampType(mapX, mapY, heightMapValue);
+  // Diagonal por la que se parte la cara superior: la que pasa por la esquina
+  // distinta a las demás, para que cada mitad continúe la rampa recta vecina.
+  _rampSplitsNwSe({ nw, ne, se, sw }) {
+    const highCount = nw + ne + se + sw;
+    if (highCount === 2) return nw === 1 && se === 1;
+    return nw !== se;
+  }
 
-              if (rampInfo.type !== this.RAMP_TYPES.NONE) {
-                const neighbors = this.getNeighborHeights(mapX, mapY);
+  // Altura (0-1) de la rampa en un punto de la casilla (u hacia el este, v hacia el sur)
+  getRampHeight({ corners }, u, v) {
+    const { nw, ne, se, sw } = corners;
+    if (this._rampSplitsNwSe(corners)) {
+      return v >= u
+        ? nw + (sw - nw) * v + (se - sw) * u
+        : nw + (ne - nw) * u + (se - ne) * v;
+    }
+    return u + v <= 1
+      ? nw + (ne - nw) * u + (sw - nw) * v
+      : se + (sw - se) * (1 - u) + (ne - se) * (1 - v);
+  }
 
-                const baseHeight = Math.min(
-                  neighbors.north,
-                  neighbors.east,
-                  neighbors.south,
-                  neighbors.west
-                );
+  // 8 floats por vértice: posición (3), UV (2), normal (3)
+  getRampVertices({ corners }) {
+    // norte = Z-, este = X+
+    const nw = [-0.5, corners.nw, -0.5];
+    const ne = [0.5, corners.ne, -0.5];
+    const se = [0.5, corners.se, 0.5];
+    const sw = [-0.5, corners.sw, 0.5];
+    const verts = [];
 
-                const targetHeight = heightMapValue;
+    // Cara superior, con la misma orientación de textura que el cubo
+    const top = (a, b, c) => {
+      const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+      const v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+      const n = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+      ];
+      const len = Math.hypot(n[0], n[1], n[2]);
+      for (const p of [a, b, c])
+        verts.push(...p, p[0] + 0.5, 0.5 - p[2], n[0] / len, n[1] / len, n[2] / len);
+    };
 
-                if (targetHeight - baseHeight === 1) {
-                  if (baseHeight > 0) {
-                    this._pushObject({
-                      type: "block",
-                      x: worldX,
-                      y: 0.0,
-                      z: worldY,
-                      tile,
-                      dist: distSq,
-                      customHeight: baseHeight,
-                    });
-                  }
+    if (this._rampSplitsNwSe(corners)) {
+      top(nw, sw, se);
+      top(nw, se, ne);
+    } else {
+      top(sw, se, ne);
+      top(sw, ne, nw);
+    }
 
-                  this._pushObject({
-                    type: "ramp",
-                    x: worldX,
-                    y: baseHeight,
-                    z: worldY,
-                    tile,
-                    dist: distSq,
-                    rampInfo,
-                    baseHeight,
-                    targetHeight,
-                  });
+    // Laterales: del suelo de la rampa hasta su borde superior
+    const wall = (a, b, normal, getU) => {
+      if (a[1] + b[1] === 0) return;
+      const a0 = [a[0], 0, a[2]];
+      const b0 = [b[0], 0, b[2]];
+      for (const p of [a0, b0, b, a0, b, a])
+        verts.push(...p, getU(p), p[1], ...normal);
+    };
 
-                  continue;
-                }
-              }
-            }
+    wall(ne, nw, [0, 0, -1], (p) => p[0] + 0.5);
+    wall(sw, se, [0, 0, 1], (p) => p[0] + 0.5);
+    wall(nw, sw, [-1, 0, 0], (p) => p[2] + 0.5);
+    wall(se, ne, [1, 0, 0], (p) => 0.5 - p[2]);
 
-            const customHeight = heightMapValue > 0 ? heightMapValue : null;
-            this._pushObject({
-              type: "block",
-              x: worldX,
-              y: 0.0,
-              z: worldY,
-              tile,
-              dist: distSq,
-              customHeight: customHeight,
-            });
-          }
-          // Procesar tiles de suelo
-          else {
-            if (heightMapValue > 0) {
-              if (this.RAMP_ENABLED) {
-                const rampInfo = this.getRampType(mapX, mapY, heightMapValue);
+    return new Float32Array(verts);
+  }
 
-                if (rampInfo.type !== this.RAMP_TYPES.NONE) {
-                  const neighbors = this.getNeighborHeights(mapX, mapY);
+  // ============================================
+  // CÁMARA Y PROYECCIÓN
+  // ============================================
 
-                  const baseHeight = Math.min(
-                    neighbors.north,
-                    neighbors.east,
-                    neighbors.south,
-                    neighbors.west
-                  );
+  // Prepara los datos de la cámara que se usan durante todo el frame
+  _updateView(camera) {
+    const pitch = Math.max(-CAMERA_MAX_PITCH, Math.min(CAMERA_MAX_PITCH, camera.pitch || 0));
+    this.view = {
+      cosA: Math.cos(camera.angle),
+      sinA: Math.sin(camera.angle),
+      cosP: Math.cos(pitch),
+      sinP: Math.sin(pitch),
+    };
+    this.view.matrix = this.getViewProjection(camera);
+  }
 
-                  const targetHeight = heightMapValue;
+  // Matriz que pasa de mundo (x, altura, y) a pantalla.
+  // 90 grados / 2 de lado a lado (x = ±profundidad / 2) y horizonte al 30 %.
+  getViewProjection(camera) {
+    const { cosA, sinA, cosP, sinP } = this.view;
+    const near = CAMERA_NEAR;
+    const far = this.MAX_RENDER_DISTANCE;
 
-                  if (targetHeight - baseHeight === 1) {
-                    if (baseHeight > 0) {
-                      this._pushObject({
-                        type: "block",
-                        x: worldX,
-                        y: 0.0,
-                        z: worldY,
-                        tile,
-                        dist: distSq,
-                        customHeight: baseHeight,
-                      });
-                    }
+    // Ejes de la cámara en el mundo: derecha, adelante y arriba
+    const right = [cosA, 0, sinA];
+    const forward = [-sinA * cosP, sinP, cosA * cosP];
+    const up = [sinA * sinP, cosP, -cosA * sinP];
+    const position = [camera.x, camera.z, camera.y];
 
-                    this._pushObject({
-                      type: "ramp",
-                      x: worldX,
-                      y: baseHeight,
-                      z: worldY,
-                      tile,
-                      dist: distSq,
-                      rampInfo,
-                      baseHeight,
-                      targetHeight,
-                    });
+    const a = (far + near) / (far - near);
+    const b = (-2 * far * near) / (far - near);
+    const m = new Float32Array(16);
+    const setRow = (row, axis, extra) => {
+      for (let i = 0; i < 3; i++) m[i * 4 + row] = axis[i];
+      m[12 + row] =
+        extra - axis[0] * position[0] - axis[1] * position[1] - axis[2] * position[2];
+    };
+    setRow(0, right.map((v) => v * 2), 0);
+    setRow(1, up.map((v, i) => v * 2 + forward[i] * 0.4), 0);
+    setRow(2, forward.map((v) => v * a), b);
+    setRow(3, forward, 0);
+    return m;
+  }
 
-                    continue;
-                  }
-                }
-              }
+  // Profundidad de un punto respecto a la cámara
+  _getDepth(camera, x, y, z) {
+    const { cosA, sinA, cosP, sinP } = this.view;
+    return (-(x - camera.x) * sinA + (z - camera.y) * cosA) * cosP + (y - camera.z) * sinP;
+  }
 
-              this._pushObject({
-                type: "block",
-                x: worldX,
-                y: 0.0,
-                z: worldY,
-                tile: tile,
-                dist: distSq,
-                customHeight: heightMapValue,
-              });
-            }
+  // ¿Puede verse una esfera? Solo mira los lados, lo cercano y lo lejano
+  _isVisible(camera, x, y, z, radius) {
+    const depth = this._getDepth(camera, x, y, z);
+    if (depth < -radius || depth > this.MAX_RENDER_DISTANCE + radius) return false;
+    const side = Math.abs((x - camera.x) * this.view.cosA + (z - camera.y) * this.view.sinA);
+    const slope = 0.5 + this.FRUSTUM_MARGIN;
+    return side - depth * slope <= radius * Math.sqrt(1 + slope * slope);
+  }
+
+  // ============================================
+  // RENDER
+  // ============================================
+
+  render(independentObjects = [], renderSky = true) {
+    const gl = this.gl;
+    this.time += 0.016;
+    const camera = this.camera;
+    this.lastCamera = camera;
+    this._updateView(camera);
+    if (this._terrainRampEnabled !== this.RAMP_ENABLED) this.invalidateTerrain();
+
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.CULL_FACE);
+    gl.enable(gl.BLEND);
+    // El canal alfa se trata aparte para que el canvas no quede transparente
+    gl.blendFuncSeparate(
+      gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA
+    );
+
+    if (renderSky) this.renderSky();
+    if (this.SKYDOME_ENABLED) this.renderSkydome(camera);
+
+    if (this.tileCount > 0) {
+      this.renderGround(camera);
+
+      gl.depthMask(true);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LEQUAL);
+
+      const chunks = this._collect(
+        camera,
+        independentObjects.length ? independentObjects.flat(2) : this._flatIndependentObjects
+      );
+
+      // 1. Lo opaco, en cualquier orden: lo resuelve la profundidad
+      gl.disable(gl.BLEND);
+      this._drawBlocks(camera, chunks);
+      this._drawModels(camera);
+
+      // 2. Lo que tiene transparencia, encima
+      gl.enable(gl.BLEND);
+      this._drawBillboards(camera);
+      gl.disable(gl.DEPTH_TEST);
+    }
+    gl.bindVertexArray(null);
+  }
+
+  // Reúne lo visible en los buffers de instancias. Devuelve los trozos de terreno.
+  _collect(camera, independentObjects) {
+    this.blockInstances.clear();
+    this.billboardInstances.clear();
+    for (const model of this.models3D.values()) model.instances.clear();
+
+    const visibleChunks = [];
+    const billboards = [];
+    const addObject = (obj, isStatic) => {
+      if (obj.type === "model3d") this._addModel(camera, obj, isStatic);
+      else if (obj.type === "billboard") {
+        // radio: el sprite mide 2 x 2 por su escala
+        if (!this._isVisible(camera, obj.x, obj.y + obj.scale, obj.z, obj.scale * 1.5)) return;
+        obj.depth = this._getDepth(camera, obj.x, obj.y, obj.z);
+        billboards.push(obj);
+      } else if (this._isVisible(camera, obj.x, obj.y + obj.height / 2, obj.z, obj.height + 1)) {
+        this.blockInstances.push([obj.x, obj.y, obj.z, obj.height, obj.tile]);
+      }
+    };
+
+    // Terreno
+    const max = this.MAX_RENDER_DISTANCE;
+    const range = (center, size) => [
+      Math.max(0, Math.floor((center - max) / CHUNK_SIZE)),
+      Math.min(Math.ceil(size / CHUNK_SIZE) - 1, Math.floor((center + max) / CHUNK_SIZE)),
+    ];
+    const [minX, maxX] = range(camera.x, this.MAP_WIDTH);
+    const [minY, maxY] = range(camera.y, this.MAP_HEIGHT);
+    const half = CHUNK_SIZE / 2;
+    for (let cy = minY; cy <= maxY; cy++) {
+      for (let cx = minX; cx <= maxX; cx++) {
+        const x = cx * CHUNK_SIZE + half;
+        const z = cy * CHUNK_SIZE + half;
+        // Mirando arriba o abajo la altura influye: se amplía el margen
+        const radius = half * Math.SQRT2 + Math.abs(this.view.sinP) * (this._getMaxHeight() + camera.z);
+        if (!this._isVisible(camera, x, camera.z, z, radius)) continue;
+        const chunk = this._getChunk(cx, cy);
+        if (chunk.vao) visibleChunks.push(chunk);
+        for (const obj of chunk.models) addObject(obj, true);
+        for (const obj of chunk.billboards) addObject(obj, true);
+      }
+    }
+
+    // Fuera del mapa solo hay objetos si el tile del límite no es de suelo
+    const limit = this.OUT_LIMIT_TILE;
+    if (limit && (this.isBlock(limit) || this.isBillboard(limit) || this.isModel3D(limit))) {
+      for (let y = Math.floor(camera.y - max); y <= camera.y + max; y++) {
+        for (let x = Math.floor(camera.x - max); x <= camera.x + max; x++) {
+          if (this.isInsideMap(x, y) || !this._isVisible(camera, x + 0.5, 0, y + 0.5, 1)) continue;
+          for (const obj of this.getCellObjects(x, y)) {
+            if (obj.type !== "ramp") addObject(obj, false);
           }
         }
       }
     }
 
-    // Objetos independientes
+    // Objetos independientes: en ellos (x, y) es el mapa y z la altura
     for (const obj of independentObjects) {
-      const worldX = obj.x;
-      const worldY = obj.y;
-      const height = obj.z;
-
-      const dx = worldX - camX;
-      const dy = worldY - camY;
-      const distSq = dx * dx + dy * dy;
-
-      if (distSq > maxDistSq) continue;
-
-      const rotY = dx * this.cachedSinA + dy * this.cachedCosA;
-      if (rotY < 0.1) continue;
-
-      const rotX = dx * this.cachedCosA - dy * this.cachedSinA;
-      const screenX = 0.5 + rotX / rotY;
-      if (screenX < -this.FRUSTUM_MARGIN || screenX > 1.0 + this.FRUSTUM_MARGIN)
-        continue;
-
+      const common = { x: obj.x, y: obj.z, z: obj.y, tile: obj.tile };
       if (this.isBillboard(obj.tile)) {
-        const proj = this.projectToScreenWithHeight(
-          worldX,
-          worldY,
-          height,
-          camera
-        );
-        if (proj.size < BILLBOARD_MINIM_SIZE) continue;
-
-        if (proj.visible) {
-          let finalTile = obj.tile;
-          if (this.isRotatableBillboard(obj.tile)) {
-            const fixedAngle =
-              obj.orientation !== undefined ? obj.orientation : null;
-
-            if (fixedAngle === null) {
-              const cacheKey = `${obj.tile}_${Math.floor(camera.angle * 100)}`;
-              if (!billboardCache.has(cacheKey)) {
-                billboardCache.set(
-                  cacheKey,
-                  this.getRotatedBillboardSprite(
-                    obj.tile,
-                    camera.angle,
-                    worldX,
-                    worldY,
-                    null
-                  )
-                );
-              }
-              finalTile = billboardCache.get(cacheKey);
-            } else {
-              finalTile = this.getRotatedBillboardSprite(
-                obj.tile,
-                camera.angle,
-                worldX,
-                worldY,
-                fixedAngle
-              );
-            }
-          }
-
-          const scale =
-            obj.scale !== undefined
-              ? obj.scale
-              : this.billboard_scales[obj.tile] || 1.0;
-
-          this._pushObject({
-            type: "billboard",
-            x: worldX,
-            y: worldY,
-            tile: finalTile,
-            dist: distSq,
-            proj,
-            scale: scale,
-          });
-        }
+        addObject({
+          ...common,
+          type: "billboard",
+          scale: obj.scale ?? (this.billboard_scales[obj.tile] || 1.0),
+          orientation: obj.orientation,
+        }, false);
       } else if (this.isBlock(obj.tile)) {
-        this._pushObject({
-          type: "block",
-          x: worldX,
-          y: height,
-          z: worldY,
-          tile: obj.tile,
-          dist: distSq,
-        });
+        addObject({ ...common, type: "block", height: this.tile_heights[obj.tile] || 1.0 }, false);
       } else if (obj.type === "model3d") {
-          this._pushObject({
-            type: "model3d",
-            modelName: obj.modelName,
-            x: worldX,
-            y: height,
-            z: worldY,
-            tile: obj.tile,
-            scale: obj.scale || 1.0,
-            rotation: obj.rotation || { x: 0, y: 0, z: 0 },
-            dist: distSq,
-            tileRepeat: obj.tileRepeat ?? false,  // ✅
-            tileScale:  obj.tileScale  ?? 1.0,   // ✅
-          });
-        }
+        addObject({
+          ...common,
+          type: "model3d",
+          modelName: obj.modelName,
+          scale: obj.scale || 1.0,
+          rotation: obj.rotation,
+          tileRepeat: obj.tileRepeat,
+          tileScale: obj.tileScale,
+        }, false);
+      }
     }
 
-    const objects = this.tempObjects.slice(0, this.objectCount);
-    objects.sort((a, b) => b.dist - a.dist);
-    return objects;
+    // De lejos a cerca, para que las transparencias se mezclen bien
+    billboards.sort((a, b) => b.depth - a.depth);
+    for (const obj of billboards) {
+      const tile = this.isRotatableBillboard(obj.tile)
+        ? this.getRotatedBillboardSprite(obj.tile, camera.angle, obj.x, obj.z, obj.orientation ?? null)
+        : obj.tile;
+      this.billboardInstances.push([obj.x, obj.y, obj.z, obj.scale, tile]);
+    }
+    return visibleChunks;
   }
 
-  drawModel3DInstanced(modelName, instances, camera) {
-    if (!instances || instances.length === 0) return;
+  _getMaxHeight() {
+    if (this._maxHeightSource !== this.heightMap) {
+      this._maxHeightSource = this.heightMap;
+      this._maxHeight = 1;
+      for (const h of this.heightMap || []) if (h > this._maxHeight) this._maxHeight = h;
+      for (const h of Object.values(this.tile_heights)) this._maxHeight = Math.max(this._maxHeight, h);
+    }
+    return this._maxHeight;
+  }
 
-    const model = this.models3D.get(modelName);
+  _addModel(camera, obj, isStatic) {
+    const model = this.models3D.get(obj.modelName);
     if (!model) return;
 
-    // ✅ Usar shader de modelos
-    this.gl.useProgram(this.modelProgram);
-
-    // Configurar geometría del modelo
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, model.buffer);
-
-    this.gl.enableVertexAttribArray(this.attribLocations.model.position);
-    this.gl.vertexAttribPointer(
-      this.attribLocations.model.position,
-      3,
-      this.gl.FLOAT,
-      false,
-      32,
-      0
-    );
-
-    this.gl.enableVertexAttribArray(this.attribLocations.model.texCoord);
-    this.gl.vertexAttribPointer(
-      this.attribLocations.model.texCoord,
-      2,
-      this.gl.FLOAT,
-      false,
-      32,
-      12
-    );
-
-    this.gl.enableVertexAttribArray(this.attribLocations.model.normal);
-    this.gl.vertexAttribPointer(
-      this.attribLocations.model.normal,
-      3,
-      this.gl.FLOAT,
-      false,
-      32,
-      20
-    );
-
-    // Uniforms comunes
-    this.gl.uniform4f(
-      this.uniformLocations.model.camera,
-      camera.x,
-      camera.y,
-      camera.z,
-      camera.angle
-    );
-    this.gl.uniform2f(
-      this.uniformLocations.model.resolution,
-      this.canvas.width,
-      this.canvas.height
-    );
-    this.gl.uniform1i(
-      this.uniformLocations.model.spriteIndex,
-      instances[0].tile
-    );
-    this.gl.uniform1f(
-      this.uniformLocations.model.spriteCount,
-      this.tile_items_size
-    );
-
-    // Iluminación
-    this.gl.uniform1i(
-      this.uniformLocations.model.illumination,
-      this.ILLUMINATION
-    );
-    this.gl.uniform1f(this.uniformLocations.model.ambient, this.AMBIENT_LIGHT);
-    this.gl.uniform1f(this.uniformLocations.model.diffuse, this.LIGHT_DIFFUSE);
-
-    const len = Math.sqrt(
-      this.lightDir[0] * this.lightDir[0] +
-        this.lightDir[1] * this.lightDir[1] +
-        this.lightDir[2] * this.lightDir[2]
-    );
-    this.gl.uniform3f(
-      this.uniformLocations.model.lightDir,
-      this.lightDir[0] / len,
-      this.lightDir[1] / len,
-      this.lightDir[2] / len
-    );
-
-    // Textura
-    this.gl.activeTexture(this.gl.TEXTURE0);
-    this.gl.bindTexture(this.gl.TEXTURE_2D, this.spriteTexture);
-    this.gl.uniform1i(this.uniformLocations.model.spritesheet, 0);
-
-    // Niebla
-    this.gl.uniform1i(this.uniformLocations.model.fogEnabled, this.FOG_ENABLED);
-    this.gl.uniform1f(this.uniformLocations.model.fogStart, this.FOG_START);
-    this.gl.uniform1f(this.uniformLocations.model.fogEnd, this.FOG_END);
-    this.gl.uniform3f(
-      this.uniformLocations.model.fogColor,
-      this.FOG_COLOR[0],
-      this.FOG_COLOR[1],
-      this.FOG_COLOR[2]
-    );
-
-    // ✅ Dibujar cada instancia con su transformación única
-    for (let i = 0; i < instances.length; i++) {
-      const inst = instances[i];
-      const rotation = inst.rotation || { x: 0, y: 0, z: 0 };
-
-      this.gl.uniform3f(
-        this.uniformLocations.model.modelPos,
-        inst.x,
-        inst.y,
-        inst.z
-      );
-      this.gl.uniform1f(
-        this.uniformLocations.model.modelScale,
-        inst.scale || 1.0
-      );
-      this.gl.uniform3f(
-        this.uniformLocations.model.modelRotation,
-        rotation.x,
-        rotation.y,
-        rotation.z
-      );
-
-      this.gl.drawArrays(this.gl.TRIANGLES, 0, model.vertexCount);
+    // Los modelos del mapa no se mueven: sus datos se calculan una sola vez
+    let data = obj.modelData;
+    if (!data || data.model !== model) {
+      data = this._getModelData(model, obj);
+      if (isStatic) obj.modelData = data;
     }
+    const [cx, cy, cz] = data.center;
+    if (!this._isVisible(camera, cx, cy, cz, data.radius)) return;
+    model.instances.push(data.instance);
+  }
 
-    // Limpiar
-    this.gl.disableVertexAttribArray(this.attribLocations.model.position);
-    this.gl.disableVertexAttribArray(this.attribLocations.model.texCoord);
-    this.gl.disableVertexAttribArray(this.attribLocations.model.normal);
+  _getModelData(model, obj) {
+    const { scale } = obj;
+    const r = this.getRotationMatrix(obj.rotation || { x: 0, y: 0, z: 0 });
+    const apply = (v) => [0, 1, 2].map((i) => r[i] * v[0] + r[3 + i] * v[1] + r[6 + i] * v[2]);
+    const c = apply(model.center);
+    const center = [obj.x + c[0] * scale, obj.y + c[1] * scale, obj.z + c[2] * scale];
+
+    return {
+      model,
+      center,
+      radius: model.radius * scale,
+      instance: [
+        ...r, obj.x, obj.y, obj.z, scale,
+        obj.tile, obj.tileRepeat ? 1 : 0, obj.tileScale ?? 1.0, model.useMaterials ? 1 : 0,
+      ],
+    };
+  }
+
+  // mat3 por columnas, con el mismo orden de giro de siempre: Y * X * Z
+  getRotationMatrix({ x = 0, y = 0, z = 0 }) {
+    const [cx, sx, cy, sy, cz, sz] = [
+      Math.cos(x), Math.sin(x), Math.cos(y), Math.sin(y), Math.cos(z), Math.sin(z),
+    ];
+    const multiply = (a, b) => {
+      const out = new Array(9);
+      for (let c = 0; c < 3; c++)
+        for (let r = 0; r < 3; r++)
+          out[c * 3 + r] = a[r] * b[c * 3] + a[3 + r] * b[c * 3 + 1] + a[6 + r] * b[c * 3 + 2];
+      return out;
+    };
+    const rx = [1, 0, 0, 0, cx, -sx, 0, sx, cx];
+    const ry = [cy, 0, sy, 0, 1, 0, -sy, 0, cy];
+    const rz = [cz, -sz, 0, sz, cz, 0, 0, 0, 1];
+    return multiply(multiply(ry, rx), rz);
+  }
+
+  // Activa un programa y le pasa los uniforms comunes que use
+  _useWorldProgram({ program, uniforms: u }, camera) {
+    const gl = this.gl;
+    gl.useProgram(program);
+
+    gl.uniform4f(u.u_camera, camera.x, camera.y, camera.z, camera.angle);
+    if (u.u_viewProj) gl.uniformMatrix4fv(u.u_viewProj, false, this.view.matrix);
+
+    gl.uniform1i(u.u_fogEnabled, this.FOG_ENABLED ? 1 : 0);
+    gl.uniform1f(u.u_fogStart, this.FOG_START);
+    gl.uniform1f(u.u_fogEnd, this.FOG_END);
+    gl.uniform3fv(u.u_fogColor, this.FOG_COLOR);
+
+    if (u.u_lightDir) {
+      const [x, y, z] = this.lightDir;
+      const len = Math.hypot(x, y, z) || 1;
+      gl.uniform3f(u.u_lightDir, x / len, y / len, z / len);
+      gl.uniform1i(u.u_illumination, this.ILLUMINATION ? 1 : 0);
+      gl.uniform1f(u.u_ambient, this.AMBIENT_LIGHT);
+      gl.uniform1f(u.u_diffuse, this.LIGHT_DIFFUSE);
+    }
+    if (u.u_tiles) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.spriteTexture);
+      gl.uniform1i(u.u_tiles, 0);
+    }
   }
 
   // Renderizar cielo
   renderSky() {
-    this.gl.disable(this.gl.DEPTH_TEST);
-    this.gl.disable(this.gl.BLEND);
-    this.gl.useProgram(this.skyProgram);
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.skyBuffer);
-    this.gl.enableVertexAttribArray(this.attribLocations.sky.position);
-    this.gl.vertexAttribPointer(
-      this.attribLocations.sky.position,
-      2,
-      this.gl.FLOAT,
-      false,
-      0,
-      0
-    );
-    this.gl.uniform3f(
-      this.uniformLocations.sky.color1,
-      this.color1[0],
-      this.color1[1],
-      this.color1[2]
-    );
-    this.gl.uniform3f(
-      this.uniformLocations.sky.color2,
-      this.color2[0],
-      this.color2[1],
-      this.color2[2]
-    );
-    this.gl.drawArrays(this.gl.TRIANGLE_STRIP, 0, 4);
+    const gl = this.gl;
+    const { program, uniforms } = this.skyProgram;
+    gl.useProgram(program);
+    gl.bindVertexArray(this.quadVAO);
+    gl.uniform3fv(uniforms.u_color1, this.color1);
+    gl.uniform3fv(uniforms.u_color2, this.color2);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
+
   renderSkydome(camera) {
-    if (!this.SKYDOME_ENABLED || !this.skydomeTexture) return;
+    const gl = this.gl;
+    const { program, uniforms } = this.skydomeProgram;
+    gl.useProgram(program);
+    gl.uniform4f(uniforms.u_camera, camera.x, camera.y, camera.z, camera.angle);
+    gl.uniform2f(uniforms.u_pitch, this.view.cosP, this.view.sinP);
 
-    this.gl.disable(this.gl.DEPTH_TEST);
-    this.gl.disable(this.gl.BLEND);
-    this.gl.enable(this.gl.BLEND);
-    this.gl.blendFunc(this.gl.SRC_ALPHA, this.gl.ONE_MINUS_SRC_ALPHA);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.skydomeTexture);
+    gl.uniform1i(uniforms.u_skydomeTexture, 0);
 
-    this.gl.useProgram(this.skydomeProgram);
-
-    // Matrices
-    const viewMatrix = this.createViewMatrix(camera);
-    const projMatrix = this.createProjectionMatrix();
-
-    this.gl.uniformMatrix4fv(
-      this.uniformLocations.skydome.viewMatrix,
-      false,
-      viewMatrix
-    );
-    this.gl.uniformMatrix4fv(
-      this.uniformLocations.skydome.projMatrix,
-      false,
-      projMatrix
-    );
-
-    // Textura
-    this.gl.activeTexture(this.gl.TEXTURE0);
-    this.gl.bindTexture(this.gl.TEXTURE_2D, this.skydomeTexture);
-    this.gl.uniform1i(this.uniformLocations.skydome.skydomeTexture, 0);
-
-    // Geometría
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.skydomeBuffer);
-    this.gl.enableVertexAttribArray(this.attribLocations.skydome.position);
-    this.gl.vertexAttribPointer(
-      this.attribLocations.skydome.position,
-      3,
-      this.gl.FLOAT,
-      false,
-      0,
-      0
-    );
-
-    this.gl.bindBuffer(this.gl.ELEMENT_ARRAY_BUFFER, this.skydomeIndexBuffer);
-    this.gl.drawElements(
-      this.gl.TRIANGLES,
-      this.skydomeVertexCount,
-      this.gl.UNSIGNED_SHORT,
-      0
-    );
-  }
-  createViewMatrix(camera) {
-    const mat = new Float32Array(16);
-    const cosA = Math.cos(camera.angle);
-    const sinA = Math.sin(camera.angle);
-
-    // Rotación Y + Traslación (la cámara está en el centro del skydome)
-    mat[0] = cosA;
-    mat[1] = 0;
-    mat[2] = sinA;
-    mat[3] = 0;
-    mat[4] = 0;
-    mat[5] = 1;
-    mat[6] = 0;
-    mat[7] = 0;
-    mat[8] = -sinA;
-    mat[9] = 0;
-    mat[10] = cosA;
-    mat[11] = 0;
-    mat[12] = 0;
-    mat[13] = -camera.z;
-    mat[14] = 0;
-    mat[15] = 1;
-
-    return mat;
-  }
-
-  createProjectionMatrix() {
-    const mat = new Float32Array(16);
-    const fov = (60 * Math.PI) / 180;
-    const aspect = this.canvas.width / this.canvas.height;
-    const near = 0.1;
-    const far = this.SKYDOME_RADIUS * 2;
-
-    const f = 1.0 / Math.tan(fov / 2);
-    mat[0] = f / aspect;
-    mat[5] = f;
-    mat[10] = (far + near) / (near - far);
-    mat[11] = -1;
-    mat[14] = (2 * far * near) / (near - far);
-
-    return mat;
+    gl.bindVertexArray(this.quadVAO);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
   // Renderizar suelo
   renderGround(camera) {
-    this.gl.disable(this.gl.DEPTH_TEST);
-    this.gl.enable(this.gl.BLEND);
-    //this.gl.disable(this.gl.BLEND);
+    const gl = this.gl;
+    const { uniforms } = this.groundProgram;
+    this._useWorldProgram(this.groundProgram, camera);
+    gl.uniform2f(uniforms.u_pitch, this.view.cosP, this.view.sinP);
+    gl.uniform1f(uniforms.u_time, this.time);
+    gl.uniform1f(uniforms.u_waterSpeed, this.WATER_SPEED);
+    gl.uniform1f(uniforms.u_waterWave, this.WATER_WAVE);
 
-    this.gl.blendFunc(this.gl.SRC_ALPHA, this.gl.ONE_MINUS_SRC_ALPHA);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.tileMapTexture);
+    gl.uniform1i(uniforms.u_tileMap, 1);
 
-    this.gl.useProgram(this.program);
-    this.gl.enableVertexAttribArray(this.attribLocations.ground.position);
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.positionBuffer);
-    this.gl.vertexAttribPointer(
-      this.attribLocations.ground.position,
-      2,
-      this.gl.FLOAT,
-      false,
-      0,
-      0
-    );
-    this.gl.uniform1f(
-      this.uniformLocations.ground.spriteCount,
-      this.tile_items_size
-    );
-    this.gl.uniform4f(
-      this.uniformLocations.ground.camera,
-      camera.x,
-      camera.y,
-      camera.z,
-      camera.angle
-    );
-
-    this.gl.activeTexture(this.gl.TEXTURE0);
-    this.gl.bindTexture(this.gl.TEXTURE_2D, this.spriteTexture);
-    this.gl.uniform1i(this.uniformLocations.ground.spritesheet, 0);
-
-    this.gl.activeTexture(this.gl.TEXTURE1);
-    this.gl.bindTexture(this.gl.TEXTURE_2D, this.tileMapTexture);
-    this.gl.uniform1i(this.uniformLocations.ground.tileMapTexture, 1);
-
-    // Niebla
-    this.gl.uniform1i(
-      this.uniformLocations.ground.fogEnabled,
-      this.FOG_ENABLED
-    );
-    this.gl.uniform1f(this.uniformLocations.ground.fogStart, this.FOG_START);
-    this.gl.uniform1f(this.uniformLocations.ground.fogEnd, this.FOG_END);
-    this.gl.uniform3f(
-      this.uniformLocations.ground.fogColor,
-      this.FOG_COLOR[0],
-      this.FOG_COLOR[1],
-      this.FOG_COLOR[2]
-    );
-
-    // ═══════════════════════════════════════
-    // TIEMPO PARA ANIMACIÓN DE AGUA
-    // ═══════════════════════════════════════
-    this.gl.uniform1f(this.uniformLocations.ground.time, this.time);
-
-    this.gl.drawArrays(this.gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindVertexArray(this.quadVAO);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  // nuevo metodo billboards
+  _drawBlocks(camera, chunks) {
+    const gl = this.gl;
+    this._useWorldProgram(this.blockProgram, camera);
 
-  drawBillboardsInstanced(tileType, instances) {
-    if (!instances || instances.length === 0) return;
-
-    this.gl.useProgram(this.billboardProgram);
-
-    // ✅ OPTIMIZACIÓN 1: Reutilizar buffer si es lo suficientemente grande
-    const requiredSize = instances.length * 16; // 4 floats * 4 bytes
-    if (
-      !this.billboardInstanceData ||
-      this.billboardInstanceData.byteLength < requiredSize
-    ) {
-      this.billboardInstanceData = new Float32Array(instances.length * 4);
+    // El terreno ya está en coordenadas del mundo
+    gl.vertexAttrib4f(Glitter7engine.ATTRIBS.a_instance, 0, 0, 0, 1);
+    for (const chunk of chunks) {
+      gl.bindVertexArray(chunk.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, chunk.vertexCount);
     }
 
-    // ✅ OPTIMIZACIÓN 2: Llenar datos sin crear nuevo array cada frame
-    for (let i = 0; i < instances.length; i++) {
-      const offset = i * 4;
-      this.billboardInstanceData[offset + 0] = instances[i].proj.x;
-      this.billboardInstanceData[offset + 1] = instances[i].proj.y;
-      this.billboardInstanceData[offset + 2] = instances[i].proj.size;
-      this.billboardInstanceData[offset + 3] = instances[i].scale || 1.0;
-    }
-    this.gl.depthMask(false);
-    this.gl.disable(this.gl.BLEND);
-
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.billboardInstanceBuffer);
-    // ✅ OPTIMIZACIÓN 3: Usar STREAM_DRAW para datos que cambian cada frame
-    this.gl.bufferData(
-      this.gl.ARRAY_BUFFER,
-      this.billboardInstanceData,
-      this.gl.STREAM_DRAW
-    );
-
-    // Configurar geometría base (esto puede moverse a initBuffers para hacerlo solo una vez)
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.billboardBuffer);
-    this.gl.enableVertexAttribArray(this.attribLocations.billboard.offset);
-    this.gl.vertexAttribPointer(
-      this.attribLocations.billboard.offset,
-      2,
-      this.gl.FLOAT,
-      false,
-      0,
-      0
-    );
-
-    // Configurar atributos de instancia
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.billboardInstanceBuffer);
-    this.gl.enableVertexAttribArray(
-      this.attribLocations.billboard.instanceData
-    );
-    this.gl.vertexAttribPointer(
-      this.attribLocations.billboard.instanceData,
-      4,
-      this.gl.FLOAT,
-      false,
-      16,
-      0
-    );
-    this.gl.vertexAttribDivisor(this.attribLocations.billboard.instanceData, 1);
-
-    // ✅ OPTIMIZACIÓN 4: Configurar uniforms una sola vez
-    this.gl.uniform1i(this.uniformLocations.billboard.spriteIndex, tileType);
-    this.gl.uniform1f(
-      this.uniformLocations.billboard.spriteCount,
-      this.tile_items_size
-    );
-    this.gl.uniform1i(
-      this.uniformLocations.billboard.fogEnabled,
-      this.FOG_ENABLED
-    );
-    this.gl.uniform1f(this.uniformLocations.billboard.fogStart, this.FOG_START);
-    this.gl.uniform1f(this.uniformLocations.billboard.fogEnd, this.FOG_END);
-    this.gl.uniform3f(
-      this.uniformLocations.billboard.fogColor,
-      this.FOG_COLOR[0],
-      this.FOG_COLOR[1],
-      this.FOG_COLOR[2]
-    );
-
-    this.gl.activeTexture(this.gl.TEXTURE0);
-    this.gl.bindTexture(this.gl.TEXTURE_2D, this.spriteTexture);
-    this.gl.uniform1i(this.uniformLocations.billboard.spritesheet, 0);
-
-    // ✅ OPTIMIZACIÓN 5: Configurar depth/blend solo una vez al inicio del render pass
-    this.gl.depthFunc(this.gl.LESS);
-    this.gl.polygonOffset(-1.0, -1.0);
-    this.gl.enable(this.gl.POLYGON_OFFSET_FILL);
-
-    // Dibujar todas las instancias de una vez
-    this.gl.drawArraysInstanced(this.gl.TRIANGLES, 0, 6, instances.length);
-
-    this.gl.disable(this.gl.POLYGON_OFFSET_FILL);
-    this.gl.vertexAttribDivisor(this.attribLocations.billboard.instanceData, 0);
-  }
-
-  // Renderizar billboard
-  drawBillboard(billboard) {
-    this.gl.useProgram(this.billboardProgram);
-
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.billboardBuffer);
-    this.gl.enableVertexAttribArray(this.attribLocations.billboard.offset);
-    this.gl.vertexAttribPointer(
-      this.attribLocations.billboard.offset,
-      2,
-      this.gl.FLOAT,
-      false,
-      0,
-      0
-    );
-
-    this.gl.uniform2f(
-      this.uniformLocations.billboard.screenPos,
-      billboard.proj.x,
-      billboard.proj.y
-    );
-    this.gl.uniform1f(
-      this.uniformLocations.billboard.size,
-      billboard.proj.size
-    );
-    this.gl.uniform1f(
-      this.uniformLocations.billboard.scale,
-      billboard.scale || 1.0
-    );
-    this.gl.uniform1i(
-      this.uniformLocations.billboard.spriteIndex,
-      billboard.tile
-    );
-    this.gl.uniform1f(
-      this.uniformLocations.billboard.spriteCount,
-      this.tile_items_size
-    );
-    //niebla
-    // Calcular distancia del billboard
-    const dx = billboard.x - this.lastCamera.x;
-    const dy = billboard.y - this.lastCamera.y;
-    const distance = Math.sqrt(dx * dx + dy * dy);
-
-    // Añadir uniforms de niebla
-    this.gl.uniform1i(
-      this.uniformLocations.billboard.fogEnabled,
-      this.FOG_ENABLED
-    );
-    this.gl.uniform1f(this.uniformLocations.billboard.fogStart, this.FOG_START);
-    this.gl.uniform1f(this.uniformLocations.billboard.fogEnd, this.FOG_END);
-    this.gl.uniform3f(
-      this.uniformLocations.billboard.fogColor,
-      this.FOG_COLOR[0],
-      this.FOG_COLOR[1],
-      this.FOG_COLOR[2]
-    );
-    this.gl.uniform1f(this.uniformLocations.billboard.distance, distance);
-
-    this.gl.activeTexture(this.gl.TEXTURE0);
-    this.gl.bindTexture(this.gl.TEXTURE_2D, this.spriteTexture);
-    this.gl.uniform1i(this.uniformLocations.billboard.spritesheet, 0);
-
-    this.gl.depthFunc(this.gl.LEQUAL);
-    this.gl.polygonOffset(-1.0, -1.0);
-    this.gl.enable(this.gl.POLYGON_OFFSET_FILL);
-
-    this.gl.drawArrays(this.gl.TRIANGLES, 0, 6);
-
-    this.gl.disable(this.gl.POLYGON_OFFSET_FILL);
-  }
-
-  // Renderizar bloques instanciados
-  // Renderizar bloques instanciados
-  drawBlocksInstanced(tileType, instances, camera) {
-    if (!instances || instances.length === 0) return;
-
-    this.gl.useProgram(this.blockProgram);
-
-    // Usar altura por defecto del tile
-    const defaultHeight = this.tile_heights[tileType] || 1.0;
-
-    const instanceData = new Float32Array(instances.length * 4);
-    for (let i = 0; i < instances.length; i++) {
-      // Usar customHeight individual de cada instancia, o el valor por defecto
-      const height =
-        instances[i].customHeight !== undefined &&
-        instances[i].customHeight !== null
-          ? instances[i].customHeight
-          : defaultHeight;
-
-      instanceData[i * 4 + 0] = instances[i].x;
-      instanceData[i * 4 + 1] = instances[i].y;
-      instanceData[i * 4 + 2] = instances[i].z;
-      instanceData[i * 4 + 3] = height;
-    }
-
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.instanceBuffer);
-    this.gl.bufferData(
-      this.gl.ARRAY_BUFFER,
-      instanceData,
-      this.gl.DYNAMIC_DRAW
-    );
-
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.cubeBuffer);
-
-    this.gl.enableVertexAttribArray(this.attribLocations.block.position);
-    this.gl.vertexAttribPointer(
-      this.attribLocations.block.position,
-      3,
-      this.gl.FLOAT,
-      false,
-      32,
-      0
-    );
-
-    this.gl.enableVertexAttribArray(this.attribLocations.block.texCoord);
-    this.gl.vertexAttribPointer(
-      this.attribLocations.block.texCoord,
-      2,
-      this.gl.FLOAT,
-      false,
-      32,
-      12
-    );
-
-    this.gl.enableVertexAttribArray(this.attribLocations.block.normal);
-    this.gl.vertexAttribPointer(
-      this.attribLocations.block.normal,
-      3,
-      this.gl.FLOAT,
-      false,
-      32,
-      20
-    );
-
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.instanceBuffer);
-    this.gl.enableVertexAttribArray(this.attribLocations.block.instanceData);
-    this.gl.vertexAttribPointer(
-      this.attribLocations.block.instanceData,
-      4,
-      this.gl.FLOAT,
-      false,
-      16,
-      0
-    );
-    this.gl.vertexAttribDivisor(this.attribLocations.block.instanceData, 1);
-
-    this.gl.uniform4f(
-      this.uniformLocations.block.camera,
-      camera.x,
-      camera.y,
-      camera.z,
-      camera.angle
-    );
-    this.gl.uniform2f(
-      this.uniformLocations.block.resolution,
-      this.canvas.width,
-      this.canvas.height
-    );
-    this.gl.uniform1i(this.uniformLocations.block.spriteIndex, tileType);
-    this.gl.uniform1f(
-      this.uniformLocations.block.spriteCount,
-      this.tile_items_size
-    );
-
-    this.gl.uniform1i(
-      this.uniformLocations.block.illumination,
-      this.ILLUMINATION
-    );
-    this.gl.uniform1f(this.uniformLocations.block.ambient, this.AMBIENT_LIGHT);
-    this.gl.uniform1f(this.uniformLocations.block.diffuse, this.LIGHT_DIFFUSE);
-
-    const len = Math.sqrt(
-      this.lightDir[0] * this.lightDir[0] +
-        this.lightDir[1] * this.lightDir[1] +
-        this.lightDir[2] * this.lightDir[2]
-    );
-    this.gl.uniform3f(
-      this.uniformLocations.block.lightDir,
-      this.lightDir[0] / len,
-      this.lightDir[1] / len,
-      this.lightDir[2] / len
-    );
-
-    this.gl.activeTexture(this.gl.TEXTURE0);
-    this.gl.bindTexture(this.gl.TEXTURE_2D, this.spriteTexture);
-    this.gl.uniform1i(this.uniformLocations.block.spritesheet, 0);
-
-    // Añadir uniforms de niebla antes del drawArraysInstanced:
-    this.gl.uniform1i(this.uniformLocations.block.fogEnabled, this.FOG_ENABLED);
-    this.gl.uniform1f(this.uniformLocations.block.fogStart, this.FOG_START);
-    this.gl.uniform1f(this.uniformLocations.block.fogEnd, this.FOG_END);
-    this.gl.uniform3f(
-      this.uniformLocations.block.fogColor,
-      this.FOG_COLOR[0],
-      this.FOG_COLOR[1],
-      this.FOG_COLOR[2]
-    );
-
-    this.gl.drawArraysInstanced(this.gl.TRIANGLES, 0, 36, instances.length);
-
-    this.gl.vertexAttribDivisor(this.attribLocations.block.instanceData, 0);
-  }
-
-  // Modificar el método render principal
-render(independentObjects = [], renderSky = true) {
-  this.time += 0.016;
-  let camera = this.camera;
-  this.lastCamera = camera;
-  this.updateTrigCache(camera);
-
-  this.gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-
-  if (renderSky) this.renderSky();
-  if (this.SKYDOME_ENABLED) this.renderSkydome(camera);
-
-  this.renderGround(camera);
-  this.gl.clear(this.gl.DEPTH_BUFFER_BIT);
-
-  const allObjects = this.collectRenderableObjects(
-    camera,
-    independentObjects.length ? independentObjects.flat(2) : this._flatIndependentObjects
-  );
-
-  this.gl.enable(this.gl.DEPTH_TEST);
-  this.gl.depthFunc(this.gl.LESS);
-  this.gl.depthMask(true);
-  this.gl.disable(this.gl.BLEND);
-
-  // Agrupar objetos por tipo
-  let currentBlockTile = null;
-  let blockBatch = [];
-  // ❌ ELIMINAR: let currentModelName = null;
-  // ❌ ELIMINAR: let modelBatch = [];
-
-  for (let i = 0; i < allObjects.length; i++) {
-    const obj = allObjects[i];
-    if (obj.type === "block") {
-      // Agrupar bloques
-      if (currentBlockTile === obj.tile) {
-        blockBatch.push(obj);
-      } else {
-        if (blockBatch.length > 0) {
-          this.drawBlocksInstanced(currentBlockTile, blockBatch, camera);
-        }
-        currentBlockTile = obj.tile;
-        blockBatch = [obj];
-      }
-    } else if (obj.type === "model3d") {
-      // Dibujar bloques pendientes
-      if (blockBatch.length > 0) {
-        this.drawBlocksInstanced(currentBlockTile, blockBatch, camera);
-        blockBatch = [];
-        currentBlockTile = null;
-      }
-
-      this.drawSingleModel3D(obj, camera);
-
-    } else if (obj.type === "billboard") {
-      // Dibujar bloques pendientes
-      if (blockBatch.length > 0) {
-        this.drawBlocksInstanced(currentBlockTile, blockBatch, camera);
-        blockBatch = [];
-        currentBlockTile = null;
-      }
-
-      this.gl.enable(this.gl.BLEND);
-      this.gl.blendFunc(this.gl.SRC_ALPHA, this.gl.ONE_MINUS_SRC_ALPHA);
-      this.gl.depthMask(false);
-
-      // Agrupar billboards del mismo tile sin indexOf ni splice
-      const billboardBatch = [obj];
-      while (i + 1 < allObjects.length &&
-             allObjects[i + 1].type === "billboard" &&
-             allObjects[i + 1].tile === obj.tile) {
-        i++;
-        billboardBatch.push(allObjects[i]);
-      }
-
-      this.drawBillboardsInstanced(obj.tile, billboardBatch);
-
-      this.gl.depthMask(true);
-      this.gl.disable(this.gl.BLEND);
-    } else if (obj.type === "ramp") {
-      if (blockBatch.length > 0) {
-        this.drawBlocksInstanced(currentBlockTile, blockBatch, camera);
-        blockBatch = [];
-        currentBlockTile = null;
-      }
-      this.drawRamp(obj, camera);
+    if (this.blockInstances.count > 0) {
+      this.blockInstances.upload();
+      gl.bindVertexArray(this.blockVAO);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, this.blockInstances.count);
     }
   }
 
-  // Dibujar últimos batches
-  if (blockBatch.length > 0) {
-    this.drawBlocksInstanced(currentBlockTile, blockBatch, camera);
+  // Una sola llamada de dibujo por modelo, haya las copias que haya
+  _drawModels(camera) {
+    const gl = this.gl;
+    this._useWorldProgram(this.modelProgram, camera);
+    for (const model of this.models3D.values()) {
+      if (model.instances.count === 0) continue;
+      model.instances.upload();
+      gl.bindVertexArray(model.vao);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, model.vertexCount, model.instances.count);
+    }
   }
 
-  this.gl.disable(this.gl.DEPTH_TEST);
-  this.gl.enable(this.gl.BLEND);
-}
-
-  drawSingleModel3D(modelObj, camera) {
-    const model = this.models3D.get(modelObj.modelName);
-    if (!model) return;
-
-    this.gl.useProgram(this.modelProgram);
-
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, model.buffer);
-
-    this.gl.enableVertexAttribArray(this.attribLocations.model.position);
-    this.gl.vertexAttribPointer(this.attribLocations.model.position, 3, this.gl.FLOAT, false, 32, 0);
-
-    this.gl.enableVertexAttribArray(this.attribLocations.model.texCoord);
-    this.gl.vertexAttribPointer(this.attribLocations.model.texCoord, 2, this.gl.FLOAT, false, 32, 12);
-
-    this.gl.enableVertexAttribArray(this.attribLocations.model.normal);
-    this.gl.vertexAttribPointer(this.attribLocations.model.normal, 3, this.gl.FLOAT, false, 32, 20);
-
-    this.gl.uniform4f(this.uniformLocations.model.camera, camera.x, camera.y, camera.z, camera.angle);
-    this.gl.uniform2f(this.uniformLocations.model.resolution, this.canvas.width, this.canvas.height);
-    this.gl.uniform3f(this.uniformLocations.model.modelPos, modelObj.x, modelObj.y, modelObj.z);
-    this.gl.uniform1f(this.uniformLocations.model.modelScale, modelObj.scale || 1.0);
-
-    const rotation = modelObj.rotation || { x: 0, y: 0, z: 0 };
-    this.gl.uniform3f(this.uniformLocations.model.modelRotation, rotation.x, rotation.y, rotation.z);
-
-    this.gl.uniform1i(this.uniformLocations.model.spriteIndex, modelObj.tile);
-    this.gl.uniform1f(this.uniformLocations.model.spriteCount, this.tile_items_size);
-
-    // Iluminación
-    this.gl.uniform1i(this.uniformLocations.model.illumination, this.ILLUMINATION);
-    this.gl.uniform1f(this.uniformLocations.model.ambient, this.AMBIENT_LIGHT);
-    this.gl.uniform1f(this.uniformLocations.model.diffuse, this.LIGHT_DIFFUSE);
-
-    const len = Math.sqrt(
-      this.lightDir[0] ** 2 + this.lightDir[1] ** 2 + this.lightDir[2] ** 2
-    );
-    this.gl.uniform3f(
-      this.uniformLocations.model.lightDir,
-      this.lightDir[0] / len, this.lightDir[1] / len, this.lightDir[2] / len
-    );
-
-    // Textura
-    this.gl.activeTexture(this.gl.TEXTURE0);
-    this.gl.bindTexture(this.gl.TEXTURE_2D, this.spriteTexture);
-    this.gl.uniform1i(this.uniformLocations.model.spritesheet, 0);
-
-    // Niebla
-    this.gl.uniform1i(this.uniformLocations.model.fogEnabled, this.FOG_ENABLED);
-    this.gl.uniform1f(this.uniformLocations.model.fogStart, this.FOG_START);
-    this.gl.uniform1f(this.uniformLocations.model.fogEnd, this.FOG_END);
-    this.gl.uniform3f(
-      this.uniformLocations.model.fogColor,
-      this.FOG_COLOR[0], this.FOG_COLOR[1], this.FOG_COLOR[2]
-    );
-
-    // ✅ NUEVO: tileRepeat — obtiene la config del tile o del objeto independiente
-    const tileRepeat = modelObj.tileRepeat !== undefined
-      ? modelObj.tileRepeat
-      : (this.model3d_config[modelObj.tile]?.tileRepeat ?? false);
-
-    const tileScale = modelObj.tileScale !== undefined
-      ? modelObj.tileScale
-      : (this.model3d_config[modelObj.tile]?.tileScale ?? 1.0);
-
-    this.gl.uniform1i(this.uniformLocations.model.tileRepeat, tileRepeat ? 1 : 0);
-    this.gl.uniform1f(this.uniformLocations.model.tileScale, tileScale);
-
-    // Dibujar
-    this.gl.drawArrays(this.gl.TRIANGLES, 0, model.vertexCount);
-
-    this.gl.disableVertexAttribArray(this.attribLocations.model.position);
-    this.gl.disableVertexAttribArray(this.attribLocations.model.texCoord);
-    this.gl.disableVertexAttribArray(this.attribLocations.model.normal);
+  _drawBillboards(camera) {
+    if (this.billboardInstances.count === 0) return;
+    const gl = this.gl;
+    this._useWorldProgram(this.billboardProgram, camera);
+    gl.uniform2f(this.billboardProgram.uniforms.u_cameraRight, this.view.cosA, this.view.sinA);
+    this.billboardInstances.upload();
+    gl.bindVertexArray(this.billboardVAO);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.billboardInstances.count);
   }
-  // Métodos de utilidad
+
+  // ============================================
+  // MÉTODOS DE UTILIDAD
+  // ============================================
+
   toggleIllumination() {
     this.ILLUMINATION = !this.ILLUMINATION;
     return this.ILLUMINATION;
@@ -2730,9 +1703,13 @@ render(independentObjects = [], renderSky = true) {
     this.lightDir = [x, y, z];
   }
 
+  setRampEnabled(value) {
+    this.RAMP_ENABLED = value; // render() reconstruye el terreno al detectarlo
+  }
+
   setSkyColors(color1, color2) {
-    this.color1 = color1;
-    this.color2 = color2;
+    this.color1 = this.normalizeColor(color1);
+    this.color2 = this.normalizeColor(color2);
   }
 
   resize(width, height) {
@@ -2746,9 +1723,8 @@ render(independentObjects = [], renderSky = true) {
     this.SKYDOME_ENABLED = enabled;
   }
 
-  setSkydomeRadius(radius) {
-    this.SKYDOME_RADIUS = radius;
-    this.createSkydomeGeometry();
+  // El cielo ya no tiene tamaño. Se conserva para no romper páginas antiguas
+  setSkydomeRadius() {
   }
 
   toggleFog() {
@@ -2777,562 +1753,12 @@ render(independentObjects = [], renderSky = true) {
     this.FOG_END = end;
   }
 
-  //funciones auxiliares
-
-  transformNumber(n) {
-    return Number(n).toFixed(1);
-  }
-  //rampas :
-getRampType(x, y, currentHeight) {
-  const neighbors = this.getNeighborHeights(x, y);
-  const heightDiffs = {
-    north: neighbors.north - currentHeight,
-    east: neighbors.east - currentHeight,
-    south: neighbors.south - currentHeight,
-    west: neighbors.west - currentHeight,
-  };
-
-  const highSides = [];
-  const lowSides = [];
-
-  Object.keys(heightDiffs).forEach((dir) => {
-    if (heightDiffs[dir] === 1) highSides.push(dir);
-    if (heightDiffs[dir] === -1) lowSides.push(dir);
-  });
-
-  if (highSides.length + lowSides.length === 0)
-    return { type: this.RAMP_TYPES.NONE };
-
-  const opposite = { north: "south", south: "north", east: "west", west: "east" };
-
-  // Rampa recta: hay un lado alto
-  if (highSides.length === 1) {
-    return {
-      type: this.RAMP_TYPES.STRAIGHT,
-      direction: highSides[0],
-      ascending: true,
-    };
-  }
-
-  // Rampa recta: solo hay un lado bajo → convertir a highSide opuesto
-  if (lowSides.length === 1 && highSides.length === 0) {
-    return {
-      type: this.RAMP_TYPES.STRAIGHT,
-      direction: opposite[lowSides[0]],
-      ascending: true,
-    };
-  }
-
-  // Esquina exterior: dos lados altos adyacentes
-  if (highSides.length === 2) {
-    const adjacent = this.areAdjacent(highSides[0], highSides[1]);
-    if (adjacent) {
-      return {
-        type: this.RAMP_TYPES.OUTER_CORNER,
-        corner: this.getCornerName(highSides),
-        ascending: true,
-      };
-    }
-  }
-
-  // Esquina interior: dos lados bajos adyacentes → convertir a highSides opuestos
-  if (lowSides.length === 2 && highSides.length === 0) {
-    const adjacent = this.areAdjacent(lowSides[0], lowSides[1]);
-    if (adjacent) {
-      const oppositeHighSides = lowSides.map(d => opposite[d]);
-      return {
-        type: this.RAMP_TYPES.INNER_CORNER,
-        corner: this.getCornerName(oppositeHighSides),
-        ascending: true,
-      };
-    }
-  }
-
-  return { type: this.RAMP_TYPES.NONE };
-}
-
-  getNeighborHeights(x, y) {
-    const getHeight = (nx, ny) => {
-      if (nx < 0 || ny < 0 || nx >= this.MAP_WIDTH || ny >= this.MAP_HEIGHT) {
-        return 0;
-      }
-      const idx = ny * this.MAP_WIDTH + nx;
-      return this.heightMap ? this.heightMap[idx] || 0 : 0;
-    };
-
-    return {
-      north: getHeight(x, y - 1),
-      east: getHeight(x + 1, y),
-      south: getHeight(x, y + 1),
-      west: getHeight(x - 1, y),
-    };
-  }
-
-  areAdjacent(dir1, dir2) {
-    const adjacentPairs = [
-      ["north", "east"],
-      ["east", "south"],
-      ["south", "west"],
-      ["west", "north"],
-    ];
-
-    return adjacentPairs.some(
-      (pair) =>
-        (pair[0] === dir1 && pair[1] === dir2) ||
-        (pair[1] === dir1 && pair[0] === dir2)
-    );
-  }
-
-  getCornerName(dirs) {
-    const set = new Set(dirs);
-
-    // La esquina está donde se JUNTAN los dos lados, no en el lado opuesto
-
-    // Si tenemos north + east → esquina en northeast (donde se juntan)
-    if (set.has("north") && set.has("east")) return "northeast";
-
-    // Si tenemos south + east → esquina en southeast (donde se juntan)
-    if (set.has("south") && set.has("east")) return "southeast";
-
-    // Si tenemos south + west → esquina en southwest (donde se juntan)
-    if (set.has("south") && set.has("west")) return "southwest";
-
-    // Si tenemos north + west → esquina en northwest (donde se juntan)
-    if (set.has("north") && set.has("west")) return "northwest";
-
-    return "northeast"; // Fallback
-  }
-
-  // ============================================
-  // 3. GEOMETRÍA DE RAMPAS
-  // ============================================
-
-  
-getStraightRampVertices(direction, ascending) {
-  // Rampa recta: rampa sube en la dirección especificada
-  // north = sube hacia Y-, east = sube hacia X+, south = sube hacia Y+, west = sube hacia X-
-  
-const rotations = {
-  north: 0,
-  east: 90,
-  south: 180,
-  west: 270
-};
-  
-  const angle = (rotations[direction] || 0) * Math.PI / 180;
-  const cos = Math.cos(angle);
-  const sin = Math.sin(angle);
-  
-  const rotate = (x, z) => ({
-    x: x * cos - z * sin,
-    z: x * sin + z * cos
-  });
-  
-  // Vertices base: rampa con lado bajo en Z+ (0.0) y lado alto en Z- (1.0)
-  const verts = [];
-  
-  // Cara inclinada (6 vértices = 2 triángulos)
-  const normal = { x: 0, y: 0.7071, z: 0.7071 };
-  verts.push(
-    -0.5, 0.0,  0.5,  0, 0,  normal.x, normal.y, normal.z,
-     0.5, 0.0,  0.5,  1, 0,  normal.x, normal.y, normal.z,
-     0.5, 1.0, -0.5,  1, 1,  normal.x, normal.y, normal.z,
-    
-    -0.5, 0.0,  0.5,  0, 0,  normal.x, normal.y, normal.z,
-     0.5, 1.0, -0.5,  1, 1,  normal.x, normal.y, normal.z,
-    -0.5, 1.0, -0.5,  0, 1,  normal.x, normal.y, normal.z
-  );
-  
-  // Cara trasera vertical (lado alto)
-  verts.push(
-     0.5, 1.0, -0.5,  1, 1,  0, 0, -1,
-    -0.5, 1.0, -0.5,  0, 1,  0, 0, -1,
-    -0.5, 0.0, -0.5,  0, 0,  0, 0, -1,
-    
-     0.5, 1.0, -0.5,  1, 1,  0, 0, -1,
-    -0.5, 0.0, -0.5,  0, 0,  0, 0, -1,
-     0.5, 0.0, -0.5,  1, 0,  0, 0, -1
-  );
-  
-  // Cara izquierda (triángulo)
-  verts.push(
-    -0.5, 0.0, -0.5,  0, 1,  -1, 0, 0,
-    -0.5, 1.0, -0.5,  0, 1,  -1, 0, 0,
-    -0.5, 0.0,  0.5,  1, 0,  -1, 0, 0
-  );
-  
-  // Cara derecha (triángulo)
-  verts.push(
-     0.5, 0.0,  0.5,  0, 0,  1, 0, 0,
-     0.5, 1.0, -0.5,  1, 1,  1, 0, 0,
-     0.5, 0.0, -0.5,  1, 0,  1, 0, 0
-  );
-  
-  // Cara inferior
-  verts.push(
-    -0.5, 0.0, -0.5,  0, 0,  0, -1, 0,
-     0.5, 0.0, -0.5,  1, 0,  0, -1, 0,
-     0.5, 0.0,  0.5,  1, 1,  0, -1, 0,
-    
-    -0.5, 0.0, -0.5,  0, 0,  0, -1, 0,
-     0.5, 0.0,  0.5,  1, 1,  0, -1, 0,
-    -0.5, 0.0,  0.5,  0, 1,  0, -1, 0
-  );
-  
-  // Rotar todos los vértices según la dirección
-  const rotated = [];
-  for (let i = 0; i < verts.length; i += 8) {
-    const pos = rotate(verts[i], verts[i + 2]);
-    rotated.push(
-      pos.x, verts[i + 1], pos.z,  // Posición rotada
-      verts[i + 3], verts[i + 4],  // UV
-      verts[i + 5], verts[i + 6], verts[i + 7]  // Normales (sin rotar por simplicidad)
-    );
-  }
-  
-  return new Float32Array(rotated);
-}
-
-
-getInnerCornerRampVertices(corner, ascending) {
-  // Esquina interior: rampa diagonal
-  // El vértice alto está en la esquina especificada
-  
-// En getInnerCornerRampVertices() - CAMBIAR a:
-const rotations = {
-  northeast: 180,
-  southeast: 270,  // ← bien
-  southwest: 0,  //<-- bien
-  northwest: 90   // ← Todo en 0
-};
-  
-  const angle = (rotations[corner] || 0) * Math.PI / 180;
-  const cos = Math.cos(angle);
-  const sin = Math.sin(angle);
-  
-  const rotate = (x, z) => ({
-    x: x * cos - z * sin,
-    z: x * sin + z * cos
-  });
-  
-  // Base: esquina interior con vértice alto en (+0.5, -0.5)
-  const verts = [];
-  const normalDiag = { x: 0.577, y: 0.577, z: 0.577 };
-  
-  // Cara inclinada diagonal principal (2 triángulos)
-  verts.push(
-    // Triángulo 1
-    -0.5, 0.0, -0.5,  0, 0,  normalDiag.x, normalDiag.y, normalDiag.z,
-    -0.5, 0.0,  0.5,  0, 1,  normalDiag.x, normalDiag.y, normalDiag.z,
-     0.5, 1.0, -0.5,  1, 1,  normalDiag.x, normalDiag.y, normalDiag.z,
-    
-    // Triángulo 2
-    -0.5, 0.0,  0.5,  0, 1,  normalDiag.x, normalDiag.y, normalDiag.z,
-     0.5, 0.0,  0.5,  1, 0,  normalDiag.x, normalDiag.y, normalDiag.z,
-     0.5, 1.0, -0.5,  1, 1,  normalDiag.x, normalDiag.y, normalDiag.z
-  );
-  
-  // Cara vertical norte (Z-)
-  verts.push(
-     0.5, 1.0, -0.5,  1, 1,  0, 0, -1,
-    -0.5, 0.0, -0.5,  0, 0,  0, 0, -1,
-     0.5, 0.0, -0.5,  1, 0,  0, 0, -1
-  );
-  
-  // Cara vertical este (X+)
-  verts.push(
-     0.5, 0.0, -0.5,  0, 0,  1, 0, 0,
-     0.5, 1.0, -0.5,  0, 1,  1, 0, 0,
-     0.5, 0.0,  0.5,  1, 0,  1, 0, 0
-  );
-  
-  // Cara inferior
-  verts.push(
-    -0.5, 0.0, -0.5,  0, 0,  0, -1, 0,
-     0.5, 0.0, -0.5,  1, 0,  0, -1, 0,
-     0.5, 0.0,  0.5,  1, 1,  0, -1, 0,
-    
-    -0.5, 0.0, -0.5,  0, 0,  0, -1, 0,
-     0.5, 0.0,  0.5,  1, 1,  0, -1, 0,
-    -0.5, 0.0,  0.5,  0, 1,  0, -1, 0
-  );
-  
-  // Rotar según esquina
-  const rotated = [];
-  for (let i = 0; i < verts.length; i += 8) {
-    const pos = rotate(verts[i], verts[i + 2]);
-    rotated.push(
-      pos.x, verts[i + 1], pos.z,
-      verts[i + 3], verts[i + 4],
-      verts[i + 5], verts[i + 6], verts[i + 7]
-    );
-  }
-  
-  return new Float32Array(rotated);
-}
-
-
-getOuterCornerRampVertices(corner, ascending) {
-    // Esquina exterior: rampa convexa (pirámide invertida)
-    // El vértice bajo está en la esquina especificada
-    //TODO
-    const rotations = {
-      northeast: 180,   // ← Cambiar de 90
-      southeast: 270,   // ← Cambiar de 90
-      southwest: 0,     // ← Cambiar de 90
-      northwest: 90     // ← Mantener
-    };
-    
-    const angle = (rotations[corner] || 0) * Math.PI / 180;
-    const cos = Math.cos(angle);
-    const sin = Math.sin(angle);
-    
-    const rotate = (x, z) => ({
-      x: x * cos - z * sin,
-      z: x * sin + z * cos
-    });
-    
-    // Base: esquina exterior con vértice bajo en (+0.5, -0.5, 0.0)
-    const verts = [];
-    const normalNE = { x: 0.577, y: 0.577, z: -0.577 };
-    const normalNW = { x: -0.577, y: 0.577, z: -0.577 };
-    
-    // Cara inclinada norte (Z-) - triángulo
-    verts.push(
-      -0.5, 1.0, -0.5,  0, 1,  0, 0.7071, -0.7071,
-      0.5, 0.0, -0.5,  1, 0,  0, 0.7071, -0.7071,
-      0.5, 1.0, -0.5,  1, 1,  0, 0.7071, -0.7071
-    );
-    
-    // Cara inclinada este (X+) - triángulo
-    verts.push(
-      0.5, 1.0, -0.5,  1, 1,  0.7071, 0.7071, 0,
-      0.5, 0.0, -0.5,  1, 0,  0.7071, 0.7071, 0,
-      0.5, 1.0,  0.5,  0, 1,  0.7071, 0.7071, 0
-    );
-    
-    // Cara inclinada diagonal - triángulo
-    verts.push(
-      0.5, 0.0, -0.5,  1, 0,  normalNE.x, normalNE.y, normalNE.z,
-      -0.5, 1.0, -0.5,  0, 1,  normalNE.x, normalNE.y, normalNE.z,
-      0.5, 1.0,  0.5,  1, 1,  normalNE.x, normalNE.y, normalNE.z
-    );
-    
-    // Cara vertical sur (Z+)
-    verts.push(
-      -0.5, 1.0, -0.5,  0, 1,  0, 0, 1,
-      -0.5, 1.0,  0.5,  0, 1,  0, 0, 1,
-      0.5, 1.0,  0.5,  1, 1,  0, 0, 1
-    );
-    
-    // Cara vertical oeste (X-)
-    verts.push(
-      -0.5, 1.0,  0.5,  1, 1,  -1, 0, 0,
-      -0.5, 1.0, -0.5,  0, 1,  -1, 0, 0,
-      -0.5, 0.0, -0.5,  0, 0,  -1, 0, 0
-    );
-    
-    // Cara superior (techo plano)
-    verts.push(
-      -0.5, 1.0, -0.5,  0, 0,  0, 1, 0,
-      0.5, 1.0,  0.5,  1, 1,  0, 1, 0,
-      -0.5, 1.0,  0.5,  0, 1,  0, 1, 0,
-      
-      -0.5, 1.0, -0.5,  0, 0,  0, 1, 0,
-      0.5, 1.0, -0.5,  1, 0,  0, 1, 0,
-      0.5, 1.0,  0.5,  1, 1,  0, 1, 0
-    );
-    
-    // Cara inferior
-    verts.push(
-      -0.5, 0.0, -0.5,  0, 0,  0, -1, 0,
-      0.5, 0.0, -0.5,  1, 0,  0, -1, 0,
-      0.5, 0.0,  0.5,  1, 1,  0, -1, 0,
-      
-      -0.5, 0.0, -0.5,  0, 0,  0, -1, 0,
-      0.5, 0.0,  0.5,  1, 1,  0, -1, 0,
-      -0.5, 0.0,  0.5,  0, 1,  0, -1, 0
-    );
-    
-    // Rotar según esquina
-    const rotated = [];
-    for (let i = 0; i < verts.length; i += 8) {
-      const pos = rotate(verts[i], verts[i + 2]);
-      rotated.push(
-        pos.x, verts[i + 1], pos.z,
-        verts[i + 3], verts[i + 4],
-        verts[i + 5], verts[i + 6], verts[i + 7]
-      );
-    }
-    
-    return new Float32Array(rotated);
-  }
-
-  getRampVertices(rampInfo) {
-    // Retorna vértices personalizados según el tipo de rampa
-    const { type, direction, corner, ascending } = rampInfo;
-
-    if (type === this.RAMP_TYPES.STRAIGHT) {
-      return this.getStraightRampVertices(direction, ascending);
-    } else if (type === this.RAMP_TYPES.INNER_CORNER) {
-      return this.getInnerCornerRampVertices(corner, ascending);
-    } else if (type === this.RAMP_TYPES.OUTER_CORNER) {
-      return this.getOuterCornerRampVertices(corner, ascending);
-    }
-
-    return null;
-  }
-
-  drawRamp(ramp, camera) {
-    // Crear geometría específica para esta rampa
-    const rampVertices = this.getRampVertices(ramp.rampInfo);
-    if (!rampVertices) return;
-
-    this.gl.useProgram(this.blockProgram);
-    this.gl.disable(this.gl.CULL_FACE);
-
-    // Buffer temporal para esta rampa - IMPORTANTE: vincular ANTES de configurar atributos
-    const tempBuffer = this.gl.createBuffer();
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, tempBuffer);
-    this.gl.bufferData(
-      this.gl.ARRAY_BUFFER,
-      rampVertices,
-      this.gl.DYNAMIC_DRAW
-    );
-
-    // Configurar atributos con el buffer temporal ya vinculado
-    // Stride = 32 bytes (3 floats pos + 2 floats UV + 3 floats normal = 8 floats * 4 bytes)
-    this.gl.enableVertexAttribArray(this.attribLocations.block.position);
-    this.gl.vertexAttribPointer(
-      this.attribLocations.block.position,
-      3,
-      this.gl.FLOAT,
-      false,
-      32,
-      0
-    );
-
-    this.gl.enableVertexAttribArray(this.attribLocations.block.texCoord);
-    this.gl.vertexAttribPointer(
-      this.attribLocations.block.texCoord,
-      2,
-      this.gl.FLOAT,
-      false,
-      32,
-      12
-    );
-
-    this.gl.enableVertexAttribArray(this.attribLocations.block.normal);
-    this.gl.vertexAttribPointer(
-      this.attribLocations.block.normal,
-      3,
-      this.gl.FLOAT,
-      false,
-      32,
-      20
-    );
-
-    // Resetear divisor para estos atributos (no son instanciados)
-    this.gl.vertexAttribDivisor(this.attribLocations.block.position, 0);
-    this.gl.vertexAttribDivisor(this.attribLocations.block.texCoord, 0);
-    this.gl.vertexAttribDivisor(this.attribLocations.block.normal, 0);
-
-    // Ahora configurar el instance buffer
-    //const height = ramp.targetHeight - ramp.baseHeight;
-    const instanceData = new Float32Array([
-      ramp.x,
-      ramp.y,
-      ramp.z,
-      ramp.targetHeight - ramp.baseHeight,
-    ]);
-
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.instanceBuffer);
-    this.gl.bufferData(
-      this.gl.ARRAY_BUFFER,
-      instanceData,
-      this.gl.DYNAMIC_DRAW
-    );
-
-    this.gl.enableVertexAttribArray(this.attribLocations.block.instanceData);
-    this.gl.vertexAttribPointer(
-      this.attribLocations.block.instanceData,
-      4,
-      this.gl.FLOAT,
-      false,
-      16,
-      0
-    );
-    this.gl.vertexAttribDivisor(this.attribLocations.block.instanceData, 1);
-
-    // Uniforms
-    this.gl.uniform4f(
-      this.uniformLocations.block.camera,
-      camera.x,
-      camera.y,
-      camera.z,
-      camera.angle
-    );
-    this.gl.uniform2f(
-      this.uniformLocations.block.resolution,
-      this.canvas.width,
-      this.canvas.height
-    );
-    this.gl.uniform1i(this.uniformLocations.block.spriteIndex, ramp.tile);
-    this.gl.uniform1f(
-      this.uniformLocations.block.spriteCount,
-      this.tile_items_size
-    );
-
-    // Iluminación y niebla
-    this.gl.uniform1i(
-      this.uniformLocations.block.illumination,
-      this.ILLUMINATION
-    );
-    this.gl.uniform1f(this.uniformLocations.block.ambient, this.AMBIENT_LIGHT);
-    this.gl.uniform1f(this.uniformLocations.block.diffuse, this.LIGHT_DIFFUSE);
-
-    const len = Math.sqrt(
-      this.lightDir[0] * this.lightDir[0] +
-        this.lightDir[1] * this.lightDir[1] +
-        this.lightDir[2] * this.lightDir[2]
-    );
-    this.gl.uniform3f(
-      this.uniformLocations.block.lightDir,
-      this.lightDir[0] / len,
-      this.lightDir[1] / len,
-      this.lightDir[2] / len
-    );
-
-    this.gl.activeTexture(this.gl.TEXTURE0);
-    this.gl.bindTexture(this.gl.TEXTURE_2D, this.spriteTexture);
-    this.gl.uniform1i(this.uniformLocations.block.spritesheet, 0);
-
-    this.gl.uniform1i(this.uniformLocations.block.fogEnabled, this.FOG_ENABLED);
-    this.gl.uniform1f(this.uniformLocations.block.fogStart, this.FOG_START);
-    this.gl.uniform1f(this.uniformLocations.block.fogEnd, this.FOG_END);
-    this.gl.uniform3f(
-      this.uniformLocations.block.fogColor,
-      this.FOG_COLOR[0],
-      this.FOG_COLOR[1],
-      this.FOG_COLOR[2]
-    );
-
-    // Dibujar
-    const vertexCount = rampVertices.length / 8; // 8 floats por vértice
-    this.gl.drawArraysInstanced(this.gl.TRIANGLES, 0, vertexCount, 1);
-
-    // CRÍTICO: Limpiar TODOS los atributos y divisores
-    this.gl.disableVertexAttribArray(this.attribLocations.block.position);
-    this.gl.disableVertexAttribArray(this.attribLocations.block.texCoord);
-    this.gl.disableVertexAttribArray(this.attribLocations.block.normal);
-    this.gl.disableVertexAttribArray(this.attribLocations.block.instanceData);
-    this.gl.vertexAttribDivisor(this.attribLocations.block.instanceData, 0);
-
-    this.gl.deleteBuffer(tempBuffer);
-  }
   setWaterTiles(tiles) {
     this.water_tiles = tiles;
     this.water_tiles_set = new Set(tiles);
+    // Los tiles de agua van escritos dentro del shader del suelo
+    this.gl.deleteProgram(this.groundProgram.program);
+    this.groundProgram = this.createProgram(this.getGroundVS(), this.getGroundFS());
   }
 
   setWaterAnimation(speed, wave) {
@@ -3344,38 +1770,74 @@ getOuterCornerRampVertices(corner, ascending) {
     return this.water_tiles_set.has(tile);
   }
 
-  async loadModel(name, objUrl) {
+  // options.materials: usar los colores del .mtl en lugar del spritesheet
+  async loadModel(name, objUrl, options = {}) {
+    const gl = this.gl;
+    const { ATTRIBS } = Glitter7engine;
     try {
-      console.log(`Cargando modelo: ${name} desde ${objUrl}`);
-
       const objData = await OBJLoader.load(objUrl);
-      const vertexArray = OBJLoader.toVertexArray(objData);
+      let materials = null;
+      if (options.materials) {
+        if (!objData.materialFile) throw new Error("el .obj no indica ningún .mtl");
+        const folder = objUrl.slice(0, objUrl.lastIndexOf("/") + 1);
+        materials = await OBJLoader.loadMaterials(folder + objData.materialFile);
+      }
+      const vertexArray = OBJLoader.toVertexArray(objData, materials);
 
-      // Crear buffer WebGL
-      const buffer = this.gl.createBuffer();
-      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, buffer);
-      this.gl.bufferData(
-        this.gl.ARRAY_BUFFER,
-        vertexArray,
-        this.gl.STATIC_DRAW
-      );
+      const buffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, vertexArray, gl.STATIC_DRAW);
+
+      const instances = new InstanceBuffer(gl, MODEL_STRIDE);
+      const vao = this._createVAO([
+        {
+          buffer,
+          stride: MODEL_VERTEX_STRIDE,
+          attribs: [
+            [ATTRIBS.a_position, 3],
+            [ATTRIBS.a_texCoord, 2],
+            [ATTRIBS.a_normal, 3],
+            [ATTRIBS.a_color, 3],
+          ],
+        },
+        {
+          buffer: instances.buffer,
+          stride: MODEL_STRIDE,
+          instanced: true,
+          attribs: [[ATTRIBS.a_rotation, 9], [ATTRIBS.a_instance, 4], [ATTRIBS.a_options, 4]],
+        },
+      ]);
 
       const model = {
         name,
-        vertexCount: vertexArray.length / 8, // 8 floats por vértice
+        vertexCount: vertexArray.length / MODEL_VERTEX_STRIDE,
         buffer,
-        vertexArray,
+        vao,
+        instances,
+        useMaterials: materials !== null,
+        ...this._getModelBounds(vertexArray),
       };
-
       this.models3D.set(name, model);
-      this.modelBuffers.set(name, buffer);
-
-      console.log(`Modelo ${name} cargado: ${model.vertexCount} vértices`);
       return model;
     } catch (error) {
       console.error(`Error cargando modelo ${name}:`, error);
       throw error;
     }
+  }
+
+  _getModelBounds(vertexArray) {
+    const min = [Infinity, Infinity, Infinity];
+    const max = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < vertexArray.length; i += MODEL_VERTEX_STRIDE) {
+      for (let k = 0; k < 3; k++) {
+        min[k] = Math.min(min[k], vertexArray[i + k]);
+        max[k] = Math.max(max[k], vertexArray[i + k]);
+      }
+    }
+    return {
+      center: min.map((v, k) => (v + max[k]) / 2),
+      radius: Math.hypot(...min.map((v, k) => (max[k] - v) / 2)),
+    };
   }
 
   createModelInstance(modelName, x, y, z, options = {}) {
@@ -3402,15 +1864,31 @@ getOuterCornerRampVertices(corner, ascending) {
       : c;
   }
 }
-//parser obj
-// Agregar a glitter7engine.js
 
+//parser obj
 class OBJLoader {
-  static async load(url) {
+  static async fetchText(url) {
     const response = await fetch(url);
-    const text = await response.text();
-    return this.parse(text);
+    if (!response.ok) throw new Error(`${url}: error ${response.status}`);
+    return response.text();
   }
+
+  static async load(url) {
+    return this.parse(await this.fetchText(url));
+  }
+
+  // Colores difusos de un .mtl: { nombre: [r, g, b] }
+  static async loadMaterials(url) {
+    const colors = {};
+    let current = null;
+    for (const line of (await this.fetchText(url)).split("\n")) {
+      const [type, ...rest] = line.trim().split(/\s+/);
+      if (type === "newmtl") current = rest.join(" ");
+      else if (type === "Kd" && current !== null) colors[current] = rest.slice(0, 3).map(Number);
+    }
+    return colors;
+  }
+
   static simplify(objData, targetReduction = 0.5) {
     // targetReduction: 0.5 = reducir a 50%, 0.1 = reducir a 10%
 
@@ -3441,100 +1919,92 @@ class OBJLoader {
     };
   }
 
-  static async load(url) {
-    const response = await fetch(url);
-    const text = await response.text();
-    return this.parse(text);
-  }
-
   static parse(objText) {
     const vertices = [];
     const texCoords = [];
     const normals = [];
     const faces = [];
+    let material = null;
+    let materialFile = null;
 
-    const lines = objText.split("\n");
+    // Los índices empiezan en 1; los negativos cuentan desde el final
+    const toIndex = (text, count) => {
+      if (!text) return null;
+      const n = parseInt(text);
+      return n < 0 ? count + n : n - 1;
+    };
 
-    for (const line of lines) {
+    for (const line of objText.split("\n")) {
       const parts = line.trim().split(/\s+/);
       const type = parts[0];
 
       if (type === "v") {
-        vertices.push(
-          parseFloat(parts[1]),
-          parseFloat(parts[2]),
-          parseFloat(parts[3])
-        );
+        vertices.push(parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3]));
       } else if (type === "vt") {
         texCoords.push(parseFloat(parts[1]), parseFloat(parts[2]));
       } else if (type === "vn") {
-        normals.push(
-          parseFloat(parts[1]),
-          parseFloat(parts[2]),
-          parseFloat(parts[3])
-        );
+        normals.push(parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3]));
+      } else if (type === "usemtl") {
+        material = parts.slice(1).join(" ");
+      } else if (type === "mtllib") {
+        materialFile = parts.slice(1).join(" ");
       } else if (type === "f") {
-        const face = [];
-        for (let i = 1; i < parts.length; i++) {
-          const indices = parts[i].split("/");
-          face.push({
-            v: parseInt(indices[0]) - 1,
-            vt: indices[1] ? parseInt(indices[1]) - 1 : null,
-            vn: indices[2] ? parseInt(indices[2]) - 1 : null,
-          });
-        }
+        const face = parts.slice(1).map((part) => {
+          const [v, vt, vn] = part.split("/");
+          return {
+            v: toIndex(v, vertices.length / 3),
+            vt: toIndex(vt, texCoords.length / 2),
+            vn: toIndex(vn, normals.length / 3),
+          };
+        });
+        face.material = material;
         faces.push(face);
       }
     }
 
-    return { vertices, texCoords, normals, faces };
+    return { vertices, texCoords, normals, faces, materialFile };
   }
 
-  static toVertexArray(objData) {
+  // 11 floats por vértice: posición (3), UV (2), normal (3), color (3)
+  static toVertexArray({ vertices, texCoords, normals, faces }, materials = null) {
     const vertexData = [];
 
-    for (const face of objData.faces) {
-      const triangles =
-        face.length === 3
-          ? [face]
-          : [
-              [face[0], face[1], face[2]],
-              [face[0], face[2], face[3]],
-            ];
+    for (const face of faces) {
+      const color = (materials && materials[face.material]) || [1, 1, 1];
+      let flatNormal = null; // solo si el archivo no trae normales
 
-      for (const tri of triangles) {
-        for (const vertex of tri) {
-          const vIdx = vertex.v * 3;
-          vertexData.push(
-            objData.vertices[vIdx],
-            objData.vertices[vIdx + 1],
-            objData.vertices[vIdx + 2]
-          );
-
-          if (vertex.vt !== null) {
-            const vtIdx = vertex.vt * 2;
-            vertexData.push(
-              objData.texCoords[vtIdx],
-              objData.texCoords[vtIdx + 1]
-            );
+      // Caras de cualquier número de lados, en abanico desde el primer vértice
+      for (let i = 1; i + 1 < face.length; i++) {
+        for (const { v, vt, vn } of [face[0], face[i], face[i + 1]]) {
+          vertexData.push(vertices[v * 3], vertices[v * 3 + 1], vertices[v * 3 + 2]);
+          if (vt !== null) vertexData.push(texCoords[vt * 2], texCoords[vt * 2 + 1]);
+          else vertexData.push(0, 0);
+          if (vn !== null) {
+            vertexData.push(normals[vn * 3], normals[vn * 3 + 1], normals[vn * 3 + 2]);
           } else {
-            vertexData.push(0, 0);
+            flatNormal = flatNormal || this.getFaceNormal(face, vertices);
+            vertexData.push(...flatNormal);
           }
-
-          if (vertex.vn !== null) {
-            const vnIdx = vertex.vn * 3;
-            vertexData.push(
-              objData.normals[vnIdx],
-              objData.normals[vnIdx + 1],
-              objData.normals[vnIdx + 2]
-            );
-          } else {
-            vertexData.push(0, 1, 0);
-          }
+          vertexData.push(...color);
         }
       }
     }
 
     return new Float32Array(vertexData);
+  }
+
+  // Normal de una cara de cualquier número de lados (método de Newell)
+  static getFaceNormal(face, vertices) {
+    const n = [0, 0, 0];
+    face.forEach(({ v }, i) => {
+      const a = v * 3;
+      const b = face[(i + 1) % face.length].v * 3;
+      for (let k = 0; k < 3; k++) {
+        const [p, q] = [(k + 1) % 3, (k + 2) % 3];
+        n[k] += (vertices[a + p] - vertices[b + p]) * (vertices[a + q] + vertices[b + q]);
+      }
+    });
+    const len = Math.hypot(...n);
+    return len > 0 ? n.map((v) => v / len) : [0, 1, 0];
   }
 }

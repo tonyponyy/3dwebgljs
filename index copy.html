@@ -1,12 +1,36 @@
 <html lang="es">
 <head>
   <meta charset="UTF-8" />
-  <title>Motor 3D - Iluminación Configurable</title>
+  <title>Motor 3D - Isla en kart</title>
   <style>
     body { margin: 0; overflow: hidden; background: #333; }
     canvas { display: block; }
 
+    #hud {
+      position: fixed; left: 10px; top: 10px; padding: 6px 10px;
+      font: 14px/1.5 monospace; color: #fff; background: rgba(0, 0, 0, 0.5);
+      border-radius: 6px; pointer-events: none;
+    }
 
+    /* Los botones solo salen en pantallas táctiles */
+    .mobile-controls { display: none; }
+    @media (pointer: coarse) {
+      #hud .teclas { display: none; }
+      .mobile-controls { display: block; user-select: none; -webkit-user-select: none; touch-action: none; }
+      #dpad-area { position: fixed; left: 16px; bottom: 16px; width: 168px; height: 168px; }
+      .dpad-btn, .action-btn {
+        position: absolute; width: 56px; height: 56px; border-radius: 12px;
+        display: flex; align-items: center; justify-content: center;
+        font-size: 24px; color: #fff; background: rgba(0, 0, 0, 0.45);
+      }
+      #btn-up { left: 56px; top: 0; }
+      #btn-down { left: 56px; bottom: 0; }
+      #btn-left { left: 0; top: 56px; }
+      #btn-right { right: 0; top: 56px; }
+      #action-button { position: fixed; right: 24px; bottom: 40px; width: 80px; height: 80px; }
+      #btn-action { width: 80px; height: 80px; border-radius: 50%; }
+      #btn-action::after { content: "Salto"; font: 16px monospace; }
+    }
   </style>
 </head>
 <body>
@@ -14,7 +38,11 @@
 <canvas id="glCanvas" width="960" height="540"></canvas>-->
 <canvas id="glCanvas" width="960" height="540"></canvas>
 
-<canvas id="canvasaux" width="960" height="540"></canvas>
+<div id="hud">
+  <div><span id="velocidad">0</span> km/h</div>
+  <div class="teclas">Flechas o WASD: conducir · Espacio: saltar · Mayús: turbo</div>
+  <div class="teclas">R: volver al inicio · C: cámara libre · I: iluminación</div>
+</div>
 
 <!-- Controles móviles -->
 <div class="mobile-controls">
@@ -35,23 +63,31 @@
 
 <script>
 // ====== Control de flechas y táctil
-canvas_aux = document.getElementById('canvasaux');
-const ctx = canvas_aux.getContext('2d');
-ctx.imageSmoothingEnabled = false;
-
-
 const keys = {};
 
 window.addEventListener('keydown', e => {
-  keys[e.key] = true;
-  
-  if (e.key === 'l' || e.key === 'L') {
-    ILLUMINATION = !ILLUMINATION;
-    console.log('Iluminación:', ILLUMINATION ? 'ACTIVADA' : 'DESACTIVADA');
+  const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  // Que la página no se desplace con las flechas o el espacio
+  if (key === ' ' || key.startsWith('Arrow')) e.preventDefault();
+  keys[key] = true;
+  if (e.repeat) return;
+  if (key === 'i') engine.toggleIllumination();
+  if (key === 'r') kart.reset();
+  if (key === 'c') {
+    camaraLibre = !camaraLibre;
+    kart.cameraReady = false;
+    engine.camera.pitch = 0;
   }
 });
 
-window.addEventListener('keyup', e => keys[e.key] = false);
+window.addEventListener('keyup', e => {
+  keys[e.key.length === 1 ? e.key.toLowerCase() : e.key] = false;
+});
+
+// Al cambiar de ventana no llega el keyup: se sueltan todas las teclas
+window.addEventListener('blur', () => {
+  for (const key in keys) keys[key] = false;
+});
 
 // ====== Controles táctiles ======
 function setupTouchControls() {
@@ -104,12 +140,15 @@ setupTouchControls();
 let MAX_RENDER_DISTANCE = 50;
 let FRUSTUM_MARGIN = 0.4;
 
-let billboard_tiles = [6,7,11,12,13];
-let block_tiles = [35,36,37,38,10];
+// Sprites del kart: ocupan huecos sin usar del spritesheet
+const KART_TILES = { straight: 14, right: 15, left: 16 };
+
+let billboard_tiles = [6,7,11,12,13, ...Object.values(KART_TILES)];
+let block_tiles = [35,36,37,38];
 const billboard_tiles_set = new Set(billboard_tiles);
 const block_tiles_set = new Set(block_tiles);
 
-let tile_heights = {10:23};
+let tile_heights = {};
 
 const TILE_SIZE = 96;
 const MAP_WIDTH = 40;
@@ -118,6 +157,7 @@ const MAP_HEIGHT = 40;
 
 <script src="mapa_isla.js"></script>
 <script src="glitter7engine.js"></script>
+<script src="kart.js"></script>
 
 
 <script>
@@ -126,32 +166,43 @@ const MAP_HEIGHT = 40;
 tileMap = TileMaps["mapa_isla"].layers[0].data
 
   const ei = TileMaps["mapa_isla"].layers[1].data.map(v => v > 65 ? v - 65 : v);
+
+// ====== Arreglos del mapa ======
+// Aquí x va como se ve en el motor, que refleja el mapa
+const MAPA = 200;
+function ponerCasilla(x, y, tile, altura) {
+  const i = y * MAPA + (MAPA - 1 - x);
+  if (tile !== null) tileMap[i] = tile;
+  if (altura !== undefined) ei[i] = altura;
+}
+
+// Árboles a los lados del camino, donde había gatos y ciervos gigantes
+for (let i = 0; i < tileMap.length; i++) {
+  if (tileMap[i] === 8 || tileMap[i] === 9) tileMap[i] = 1;
+}
+for (let y = 106; y <= 130; y += 6) {
+  ponerCasilla(116, y, 7);
+  ponerCasilla(125, y, 7);
+}
+
+// Colina con rampas por los cuatro lados, donde estaba la torre
+for (let dy = -4; dy <= 4; dy++) {
+  for (let dx = -4; dx <= 4; dx++) {
+    const anillo = Math.max(1, Math.abs(dx), Math.abs(dy));
+    ponerCasilla(78 + dx, 102 + dy, anillo < 2 ? 2 : 1, 5 - anillo);
+  }
+}
+
+// Entrada al castillo: el camino sube hasta la altura del patio (4)
+for (let x = 89; x <= 94; x++) {
+  ponerCasilla(x, 67, 2, 4);
+  for (let paso = 1; paso <= 3; paso++) ponerCasilla(x, 67 + paso, 2, 4 - paso);
+}
+
 // Crear el motor
 const canvas = document.getElementById('glCanvas');
 const engine = new Glitter7engine(canvas, {
 
-  //modelo 3d
-    model3dTiles: [8,9,49,50,51],
-    model3dConfig: {
-    8: {
-      modelName: 'cat',
-      scale: 0.1,
-      rotation: { x: 1.5, y: Math.PI / 4, z: 0 },
-     // height: 0,  // Altura base (o usa heightMap)
-      offset: { x: 0, y: -0.2, z: 12 },  // Ajustar posición para centrar
-      groundTile: 1,  // Tile 5 como suelo debajo del árbol
-    },
-     9: {
-      modelName: 'deer',
-      scale: 0.006,
-      rotation: { x: 0, y: 0, z: 0 },
-     // height: 0,  // Altura base (o usa heightMap)
-    //  offset: { x: 0, y: 0.3, z: 0 },  // Ajustar posición para centrar
-      groundTile: 1,  // Tile 5 como suelo debajo del árbol
-      tileRepeat: true
-    },
-
-  },
    rampEnabled: true,
 
 
@@ -187,9 +238,7 @@ heightMap: ei
   out_limit_tile: 3,
   skydome: {
     enabled: true,
-    radius: 100,
-    segments: 12,
-    rep_h: 4,
+    rep_h: 7,
     rep_v: 10
   },
   background:{
@@ -213,59 +262,86 @@ heightMap: ei
 
 // Cargar recursos
 imageToBase64("img/img_cielo.png", (img) => engine.loadSkydomeTexture(img))
-imageToBase64("img/texturas96.png", (img) => engine.loadSpritesheet(img))
-engine.loadModel('deer', 'model/deer.obj');
- engine.loadModel('cat', 'model/cat/cat.obj');
- engine.loadModel('tree', 'model/tree/tree.obj');
- engine.loadModel('tree2', 'model/tree/arbolcono.obj');
- engine.loadModel('tree3', 'model/tree/arbol4.obj');
-  engine.loadModel('coche', 'model/tree/cochev1.obj');
+cargarSprites();
 
+// Añade el kart al spritesheet. Mide 48x48: va abajo y centrado en su
+// casilla de 64, sin reescalar, para que los píxeles no se deformen
+async function cargarSprites() {
+  const cargar = (url) => new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('No se pudo cargar ' + url));
+    img.src = url;
+  });
+  const [hoja, recto, giro] = await Promise.all(
+    ['img/texturas96.png', 'img/carretera33.png', 'img/carretera34.png'].map(cargar)
+  );
+  const lienzo = document.createElement('canvas');
+  lienzo.width = hoja.width;
+  lienzo.height = hoja.height;
+  const ctx = lienzo.getContext('2d');
+  ctx.drawImage(hoja, 0, 0);
 
+  const poner = (tile, img, espejo) => {
+    ctx.save();
+    ctx.translate((tile - 1) * 64, 0);
+    ctx.clearRect(0, 0, 64, 64);
+    if (espejo) {
+      ctx.translate(64, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(img, 8, 16);
+    ctx.restore();
+  };
+  poner(KART_TILES.straight, recto);
+  poner(KART_TILES.right, giro);
+  poner(KART_TILES.left, giro, true);
+  await engine.loadSpritesheet(lienzo.toDataURL('image/png'));
+}
 
+// ====== Kart ======
+// Sale al principio del camino, mirando hacia el castillo
+const kart = new Kart(engine, 121, 129, Math.PI, {
+  tiles: KART_TILES,
+  scale: 0.7,
+  solidTiles: [7, 11, 12],  // Árboles, cactus y guardias
+  deepTiles: [4],
+  shallowTiles: [3],
+});
+let camaraLibre = false;
+const independentObjects = [kart.object];
+const velocidad = document.getElementById('velocidad');
 
-// Objetos independientes
-let playerObject = { tile: 13, x: 109.99, y: 149, z: 10.0,scale:0.5,orientation:0.29 };
-/*let playerObject = {
-  type: 'model3d',
-  modelName: 'coche',
-  x: 109.99,
-  y: 149,
-  z: 1,  // ← CAMBIO 1: Elevar el coche
-  tile: 51,
-  scale: 0.2,
-  rotation: { x: 10, y: 1, z: 0 }
-};*/
-let coches = [playerObject];
-let fx = [
-  { tile: 30, x: 109.0, y: 149.0, z: 2.0 , scale:6 },
-  { tile: 17, x: 109.0, y: 149.0, z: 0.0 },
-]
-const independentObjects = [
-  coches
-  ,
-  fx
-  ,  
-  engine.createModelInstance('cat', 124, 103, 1, { 
-    scale: 2.15, 
-    tile: 5,
-    rotation: { x: 1.5, y: 0, z: 0 },
-    tileRepeat: true,
-    tileScale: 2.0,
-  })
-];
-engine.camera = { x: 92.09999999999904, y: 85.49999999999943, z: 1.9, angle: 3.1999999999999966 }
 // Loop de render
-function gameLoop() {
+let anterior = performance.now();
+function gameLoop(ahora = performance.now()) {
+  // Si la pestaña estuvo parada, no recuperar todo ese tiempo de golpe
+  const dt = Math.min(Math.max(ahora - anterior, 0) / 1000, 0.05);
+  anterior = ahora;
 
-  if (keys.w) engine.camera.y -= 0.1;
-  if (keys.s) engine.camera.y += 0.1;
-  if (keys.a) engine.camera.x -= 0.1;
-  if (keys.d) engine.camera.x += 0.1;
-  if (keys.o) engine.camera.z += 0.1;
-  if (keys.l) engine.camera.z -= 0.1;
-  if (keys.e) engine.camera.angle -= 0.05;
-  if (keys.q) engine.camera.angle += 0.05;
+  const camera = engine.camera;
+  if (camaraLibre) {
+    const paso = 6 * dt;
+    if (keys.w) camera.y -= paso;
+    if (keys.s) camera.y += paso;
+    if (keys.a) camera.x -= paso;
+    if (keys.d) camera.x += paso;
+    if (keys.o) camera.z += paso;
+    if (keys.l) camera.z -= paso;
+    if (keys.e) camera.angle -= 3 * dt;
+    if (keys.q) camera.angle += 3 * dt;
+  } else {
+    kart.update({
+      up: keys.ArrowUp || keys.w,
+      down: keys.ArrowDown || keys.s,
+      left: keys.ArrowLeft || keys.a,
+      right: keys.ArrowRight || keys.d,
+      jump: keys[' '],
+      turbo: keys.Shift,
+    }, dt);
+    kart.updateCamera(camera, dt);
+  }
+  velocidad.textContent = Math.round(Math.abs(kart.speed) * 5);
 
   engine.render(independentObjects, true); 
   requestAnimationFrame(gameLoop);

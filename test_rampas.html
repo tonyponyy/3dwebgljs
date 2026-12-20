@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<title>Test de rampas - Glitter7engine</title>
+<style>
+  body { margin: 0; background: #222; color: #eee; font: 14px sans-serif; display: flex; height: 100vh; }
+  #vista { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: center; }
+  canvas { width: 100%; max-height: 100vh; object-fit: contain; }
+  #panel { width: 330px; box-sizing: border-box; padding: 12px; overflow: auto; background: #2d2d33; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  button { display: block; width: 100%; margin: 4px 0; padding: 7px; text-align: left; font: inherit;
+           color: #eee; background: #3d3d46; border: 1px solid #555; border-radius: 4px; cursor: pointer; }
+  button:hover { background: #4c4c58; }
+  .ok { color: #7fe08a; } .mal { color: #ff8a80; }
+  small { color: #bbb; display: block; }
+</style>
+</head>
+<body>
+<div id="vista"><canvas id="glCanvas" width="960" height="540"></canvas></div>
+<div id="panel">
+  <h1>Test de rampas</h1>
+  <div id="resumen"></div>
+  <div id="zonas"></div>
+  <button id="btnRampas"></button>
+  <button id="btnGirar">Girar alrededor de la zona: no</button>
+  <p>W/S avanzar, A/D lateral, Q/E girar, R/F subir y bajar, T/G mirar arriba y abajo.</p>
+</div>
+
+<script src="glitter7engine.js"></script>
+<script>
+// ====== Zonas de prueba ======
+// Cada cifra es una altura. El motor voltea el mapa en X, así que en pantalla
+// se ven tal cual están escritas aquí si se mira hacia el norte (arriba).
+// comprobar "todo":  ningún borde entre casillas con diferencia <= 1 puede tener escalón.
+// comprobar [[x0,y0,x1,y1], ...]: se puede recorrer esa línea sin escalones (coordenadas de la zona).
+const ZONAS = [
+  { nombre: "Meseta", info: "4 lados y 4 esquinas hacia fuera", comprobar: "todo", tile: 1, mapa: [
+    "0000000", "0111110", "0111110", "0111110", "0111110", "0111110", "0000000"] },
+  { nombre: "Pirámide de 3 niveles", info: "rampas encadenadas", comprobar: "todo", tile: 2, mapa: [
+    "00000000", "01111110", "01222210", "01233210", "01233210", "01222210", "01111110", "00000000"] },
+  { nombre: "Foso", info: "esquinas hacia dentro (solo toca en diagonal)", comprobar: "todo", tile: 3, mapa: [
+    "000000000", "011111110", "011111110", "011000110", "011000110", "011000110", "011111110", "011111110", "000000000"] },
+  { nombre: "Meseta en L", info: "una esquina de cada tipo", comprobar: "todo", tile: 4, mapa: [
+    "00000000", "01110000", "01110000", "01110000", "01111110", "01111110", "01111110", "00000000"] },
+  { nombre: "Rampa estrecha", info: "1 casilla de ancho, sube hasta 3", comprobar: [[0.5, 2.5, 7.5, 2.5]], tile: 5, mapa: [
+    "000000000", "000033330", "012333330", "000033330", "000000000"] },
+  { nombre: "Rampa ancha con precipicio", info: "los lados caen más de 1", comprobar: [[0.5, 1.5, 7.5, 1.5], [0.5, 3.5, 7.5, 3.5]], tile: 1, mapa: [
+    "000000000", "012344440", "012344440", "012344440", "000000000"] },
+  { nombre: "Pasarela de 1 de ancho", info: "rampa en las dos puntas", comprobar: [[0.5, 1.5, 7.5, 1.5]], tile: 2, mapa: [
+    "00000000", "01111110", "00000000"] },
+  { nombre: "Pico, muro y salto de 2", info: "sin sitio para rampa: deben ser bloques", comprobar: "bloques", tile: 3, mapa: [
+    "00000000", "01002200", "00002200", "00000000"] },
+  { nombre: "Mesetas unidas en diagonal", info: "dos mesetas que se tocan por una esquina", comprobar: "todo", tile: 4, mapa: [
+    "00000000", "01110000", "01110000", "01110000", "00001110", "00001110", "00001110", "00000000"] },
+  { nombre: "Bloques y billboards encima", info: "rampas con los otros tipos de tile", comprobar: "todo", tile: 6, mapa: [
+    "0000000", "0111110", "0111110", "0111110", "0111110", "0111110", "0000000"] },
+];
+
+// ====== Montar el mapa (2 filas de zonas) ======
+const MAP_WIDTH = 60, MAP_HEIGHT = 26;
+const tileMap = new Array(MAP_WIDTH * MAP_HEIGHT).fill(8);
+const heightMap = new Array(MAP_WIDTH * MAP_HEIGHT).fill(0);
+ZONAS.forEach((z, n) => {
+  z.x = 2 + (n % 5) * 12;
+  z.y = 2 + Math.floor(n / 5) * 12;
+  z.ancho = z.mapa[0].length;
+  z.alto = z.mapa.length;
+  z.mapa.forEach((fila, j) => [...fila].forEach((h, i) => {
+    const k = (z.y + j) * MAP_WIDTH + z.x + i;
+    heightMap[k] = Number(h);
+    if (heightMap[k] > 0) tileMap[k] = z.tile === 6 ? (i % 2 ? 6 : 7) : z.tile;
+  }));
+});
+// Coordenada X del mapa escrito -> X del motor (volteado)
+const motorX = (x) => MAP_WIDTH - x;
+
+// ====== Spritesheet generado: flecha hacia el norte, para ver si la textura gira mal ======
+// Así el test funciona abriendo el archivo directamente, sin servidor.
+function crearSprites() {
+  const c = document.createElement("canvas");
+  c.width = 64 * 8; c.height = 64;
+  const g = c.getContext("2d");
+  ["#5fae57", "#c98a4b", "#5b8fd0", "#b06fc0", "#d0b050", "#d06060", null, "#777c84"].forEach((color, i) => {
+    g.save(); g.translate(i * 64, 0);
+    if (color) {
+      g.fillStyle = color; g.fillRect(0, 0, 64, 64);
+      g.strokeStyle = "rgba(0,0,0,.45)"; g.lineWidth = 2; g.strokeRect(1, 1, 62, 62);
+      if (i < 6) {
+        g.fillStyle = "rgba(255,255,255,.75)"; g.beginPath();
+        g.moveTo(32, 12); g.lineTo(46, 32); g.lineTo(36, 32); g.lineTo(36, 52);
+        g.lineTo(28, 52); g.lineTo(28, 32); g.lineTo(18, 32); g.fill();
+      }
+    } else {
+      g.fillStyle = "#ffe14d"; g.beginPath(); g.arc(32, 32, 22, 0, 7); g.fill();
+    }
+    g.restore();
+  });
+  return c.toDataURL();
+}
+
+const engine = new Glitter7engine(document.getElementById("glCanvas"), {
+  tileSize: 64,
+  maxRenderDistance: 100,
+  map: { array: tileMap, mapWidth: MAP_WIDTH, mapHeight: MAP_HEIGHT },
+  heightMap,
+  rampEnabled: true,
+  blockTiles: [6],
+  billboardTiles: [7],
+  billboardScales: { 7: 0.4 },
+  billboardGroundTiles: { 7: 1 },
+  light: { illumination: true, ambientLight: 0.45, lightDiffuse: 0.6, lightDir: [0.6, 0.7, 0.3] },
+  fog: { enabled: false },
+});
+
+// ====== Comprobación: mide la superficie que el motor dibuja de verdad ======
+function recogerSuperficie() {
+  const casillas = new Map();
+  for (let y = 0; y < MAP_HEIGHT; y++)
+    for (let x = 0; x < MAP_WIDTH; x++)
+      casillas.set(x + "," + y, engine.getCellObjects(x, y)
+        .filter((o) => o.type === "block" || o.type === "ramp")
+        .map((o) => (o.type === "ramp" ? { ...o, verts: engine.getRampVertices(o.rampInfo) } : o)));
+  return casillas;
+}
+
+// Altura de la casilla (cx,cy) en el punto (x,y), que puede estar en su borde
+function alturaEn(casillas, cx, cy, x, y) {
+  let altura = 0;
+  for (const o of casillas.get(cx + "," + cy) || []) {
+    if (o.type === "block") { altura = Math.max(altura, o.y + o.height); continue; }
+    const v = o.verts, px = x - o.x, pz = y - o.z;
+    for (let i = 0; i < v.length; i += 24) {
+      const [ax, ay, az, bx, by, bz, dx, dy, dz] =
+        [v[i], v[i+1], v[i+2], v[i+8], v[i+9], v[i+10], v[i+16], v[i+17], v[i+18]];
+      const det = (bz - dz) * (ax - dx) + (dx - bx) * (az - dz);
+      if (Math.abs(det) < 1e-6) continue; // triángulo vertical
+      const a = ((bz - dz) * (px - dx) + (dx - bx) * (pz - dz)) / det;
+      const b = ((dz - az) * (px - dx) + (ax - dx) * (pz - dz)) / det;
+      const c = 1 - a - b;
+      if (Math.min(a, b, c) < -1e-4) continue;
+      altura = Math.max(altura, o.y + a * ay + b * by + c * dy);
+    }
+  }
+  return altura;
+}
+
+// Triángulos inclinados cuya normal (la que usa la luz) no coincide con su geometría
+function normalesMalas(objetos) {
+  let malas = 0;
+  for (const o of objetos) {
+    if (o.type !== "ramp") continue;
+    const v = o.verts;
+    for (let i = 0; i < v.length; i += 24) {
+      const p = (n) => [v[i + n*8], v[i + n*8 + 1], v[i + n*8 + 2]];
+      const [a, b, c] = [p(0), p(1), p(2)];
+      const u = b.map((e, k) => e - a[k]), w = c.map((e, k) => e - a[k]);
+      const n = [u[1]*w[2] - u[2]*w[1], u[2]*w[0] - u[0]*w[2], u[0]*w[1] - u[1]*w[0]];
+      const largo = Math.hypot(...n);
+      if (largo < 1e-6 || Math.abs(n[1] / largo) < 0.1) continue;
+      const punto = (n[0]*v[i+5] + n[1]*v[i+6] + n[2]*v[i+7]) / largo;
+      if (Math.abs(punto) < 0.95) malas++;
+    }
+  }
+  return malas;
+}
+
+function comprobarZona(z, casillas) {
+  const alturaMapa = (cx, cy) => engine.heightMap[cy * MAP_WIDTH + cx] || 0;
+  const x0 = motorX(z.x + z.ancho), y0 = z.y;
+  const objetos = [];
+  const fallos = [];
+  for (let cy = y0; cy < y0 + z.alto; cy++)
+    for (let cx = x0; cx < x0 + z.ancho; cx++) objetos.push(...(casillas.get(cx + "," + cy) || []));
+  const rampas = objetos.filter((o) => o.type === "ramp").length;
+
+  if (!objetos.length) fallos.push("el motor no dibuja nada en esta zona");
+  else if (!rampas && z.comprobar !== "bloques") fallos.push("no se ha creado ninguna rampa");
+
+  if (z.comprobar === "bloques") {
+    if (rampas) fallos.push(rampas + " rampas donde debía haber bloques");
+  } else if (z.comprobar === "todo") {
+    let escalones = 0;
+    for (let cy = y0; cy < y0 + z.alto; cy++)
+      for (let cx = x0; cx < x0 + z.ancho; cx++)
+        for (const [ix, iy] of [[1, 0], [0, 1]]) {
+          if (cx + ix >= x0 + z.ancho || cy + iy >= y0 + z.alto) continue;
+          if (Math.abs(alturaMapa(cx, cy) - alturaMapa(cx + ix, cy + iy)) > 1) continue;
+          let salto = 0;
+          for (const t of [0.02, 0.25, 0.5, 0.75, 0.98]) {
+            const x = ix ? cx + 1 : cx + t, y = iy ? cy + 1 : cy + t;
+            salto = Math.max(salto, Math.abs(
+              alturaEn(casillas, cx, cy, x, y) - alturaEn(casillas, cx + ix, cy + iy, x, y)));
+          }
+          if (salto > 0.05) escalones++;
+        }
+    if (escalones) fallos.push(escalones + " bordes con escalón");
+  } else {
+    z.comprobar.forEach(([ax, ay, bx, by], n) => {
+      let previa = null, peor = 0;
+      for (let i = 0; i <= 1000; i++) {
+        const x = motorX(z.x + ax + ((bx - ax) * i) / 1000), y = z.y + ay + ((by - ay) * i) / 1000;
+        const h = alturaEn(casillas, Math.floor(x), Math.floor(y), x, y);
+        if (previa !== null) peor = Math.max(peor, Math.abs(h - previa));
+        previa = h;
+      }
+      if (peor > 0.05) fallos.push(`recorrido ${n + 1}: escalón de ${peor.toFixed(2)}`);
+    });
+  }
+  const malas = normalesMalas(objetos);
+  if (malas) fallos.push(malas + " triángulos con la luz mal orientada");
+  return { rampas, fallos };
+}
+
+// ====== Interfaz ======
+let zonaActual = 0, girando = false;
+function irAZona(n, angulo = Math.PI) {
+  zonaActual = n;
+  const z = ZONAS[n], d = 9.5;
+  const cx = motorX(z.x + z.ancho / 2), cy = z.y + z.alto / 2;
+  engine.camera = { x: cx + Math.sin(angulo) * d, y: cy - Math.cos(angulo) * d, z: 5, angle: angulo };
+}
+
+window.resultados = [];
+function comprobarTodo() {
+  const estado = engine.RAMP_ENABLED;
+  engine.RAMP_ENABLED = true;
+  const casillas = recogerSuperficie();
+  window.resultados = ZONAS.map((z) => ({ zona: z.nombre, ...comprobarZona(z, casillas) }));
+  engine.RAMP_ENABLED = estado;
+  const bien = resultados.filter((r) => !r.fallos.length).length;
+  const resumen = document.getElementById("resumen");
+  resumen.className = bien === ZONAS.length ? "ok" : "mal";
+  resumen.textContent = `${bien} de ${ZONAS.length} zonas correctas`;
+  const lista = document.getElementById("zonas");
+  lista.replaceChildren(...resultados.map((r, n) => {
+    const b = document.createElement("button");
+    const estadoZona = document.createElement("span");
+    estadoZona.className = r.fallos.length ? "mal" : "ok";
+    estadoZona.textContent = r.fallos.length ? "FALLA " : "BIEN ";
+    const info = document.createElement("small");
+    info.textContent = r.fallos.join("; ") || ZONAS[n].info;
+    b.append(estadoZona, r.zona, info);
+    b.onclick = () => irAZona(n);
+    return b;
+  }));
+}
+
+const btnRampas = document.getElementById("btnRampas");
+const textoRampas = () => (btnRampas.textContent = "Rampas: " + (engine.RAMP_ENABLED ? "activadas" : "desactivadas"));
+btnRampas.onclick = () => { engine.setRampEnabled(!engine.RAMP_ENABLED); textoRampas(); };
+document.getElementById("btnGirar").onclick = (e) => {
+  girando = !girando;
+  e.target.textContent = "Girar alrededor de la zona: " + (girando ? "sí" : "no");
+};
+const keys = {};
+addEventListener("keydown", (e) => (keys[e.key.toLowerCase()] = true));
+addEventListener("keyup", (e) => (keys[e.key.toLowerCase()] = false));
+
+function gameLoop() {
+  const c = engine.camera, v = 0.1;
+  const s = Math.sin(c.angle) * v, k = Math.cos(c.angle) * v;
+  if (keys.w) { c.x -= s; c.y += k; }
+  if (keys.s) { c.x += s; c.y -= k; }
+  if (keys.d) { c.x += k; c.y += s; }
+  if (keys.a) { c.x -= k; c.y -= s; }
+  if (keys.q) c.angle += 0.03;
+  if (keys.e) c.angle -= 0.03;
+  if (keys.r) c.z += 0.08;
+  if (keys.f) c.z = Math.max(0.3, c.z - 0.08);
+  if (keys.t) c.pitch = Math.min(1.2, (c.pitch || 0) + 0.02);
+  if (keys.g) c.pitch = Math.max(-1.2, (c.pitch || 0) - 0.02);
+  if (girando) irAZona(zonaActual, c.angle + 0.01);
+  engine.render([], true);
+  requestAnimationFrame(gameLoop);
+}
+
+textoRampas();
+comprobarTodo();
+irAZona(0);
+engine.loadSpritesheet(crearSprites()).then(() => { window.listo = true; gameLoop(); });
+</script>
+</body>
+</html>
