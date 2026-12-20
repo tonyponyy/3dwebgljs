@@ -25,6 +25,13 @@ const MODEL_STRIDE = 17; // rotación 9, posición 3, escala 1, opciones 4
 const MODEL_VERTEX_STRIDE = 11; // posición 3, UV 2, normal 3, color 3
 
 const NO_ROTATION = { x: 0, y: 0, z: 0 };
+
+// Superficie de una casilla: esquinas en (x, y) del mapa y sus dos triángulos
+const CORNER_POS = { nw: [0, 0], ne: [1, 0], se: [1, 1], sw: [0, 1] };
+const SPLIT_NW_SE = [["nw", "sw", "se"], ["nw", "se", "ne"]];
+const SPLIT_SW_NE = [["sw", "se", "ne"], ["sw", "ne", "nw"]];
+// Casillas que tocan una esquina del mapa y qué esquina suya es
+const CORNER_CELLS = [[0, 0, "nw"], [-1, 0, "ne"], [0, -1, "sw"], [-1, -1, "se"]];
 const byDepthFarFirst = (a, b) => b.depth - a.depth;
 
 // Datos por instancia que se rellenan en cada frame sin crear arrays nuevos
@@ -225,6 +232,11 @@ class Glitter7engine {
     this.tileMapTexture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.tileMapTexture);
     setParams(gl.TEXTURE_2D, gl.NEAREST, gl.CLAMP_TO_EDGE);
+
+    // Normales del terreno por esquina (ver _buildNormalMap)
+    this.normalMapTexture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.normalMapTexture);
+    setParams(gl.TEXTURE_2D, gl.LINEAR, gl.CLAMP_TO_EDGE);
 
     this.skydomeTexture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.skydomeTexture);
@@ -427,11 +439,11 @@ class Glitter7engine {
   uniform float u_diffuse;
 
   vec3 shade(vec3 color, vec3 normal, float height) {
-    // AO: la base de cada nivel y las caras laterales, más oscuras
-    float ao = mix(0.8, 1.0, smoothstep(0.0, 0.4, fract(max(height - 0.001, 0.0))));
-    if (abs(normal.y) < 0.3) ao *= 0.93;
-    else if (normal.y > 0.9) ao = 1.0;
-    color *= ao;
+    // AO solo en las paredes: más oscuras y más aún al pie de cada nivel.
+    // En rampas y techos no, para que las laderas se vean continuas.
+    if (abs(normal.y) < 0.3) {
+      color *= 0.93 * mix(0.8, 1.0, smoothstep(0.0, 0.4, fract(max(height - 0.001, 0.0))));
+    }
 
     if (u_illumination) {
       color *= u_ambient + max(dot(normal, u_lightDir), 0.0) * u_diffuse;
@@ -455,6 +467,7 @@ class Glitter7engine {
   out float v_depth;
   out vec3 v_normal;
   out float v_height;
+  out vec2 v_worldXZ;
   flat out float v_layer;
 
   void main() {
@@ -466,6 +479,7 @@ class Glitter7engine {
     v_texCoord = vec2(a_texCoord.x, a_texCoord.y * mix(1.0, height, isVertical));
     v_depth = gl_Position.w;
     v_height = worldPos.y;
+    v_worldXZ = worldPos.xz;
     v_normal = a_normal;
     v_layer = a_tile - 1.0;
   }`;
@@ -478,8 +492,11 @@ class Glitter7engine {
   in float v_depth;
   in vec3 v_normal;
   in float v_height;
+  in vec2 v_worldXZ;
   flat in float v_layer;
   out vec4 outColor;
+  uniform sampler2D u_normalMap; // normales del terreno, una por esquina del mapa
+  uniform bool u_smoothNormals;
   ${this.getTilesGLSL()}
   ${this.getLightGLSL()}
   ${this.getFogGLSL()}
@@ -487,7 +504,13 @@ class Glitter7engine {
   void main() {
     vec4 color = unpremultiply(texture(u_tiles, vec3(v_texCoord.x, 1.0 - v_texCoord.y, v_layer)));
     if (color.a < 0.1) discard;
-    vec3 finalColor = shade(color.rgb, normalize(v_normal), v_height);
+    vec3 normal = normalize(v_normal);
+    // Techos y rampas del terreno: normal suavizada, leída por píxel
+    if (u_smoothNormals && normal.y > 0.5) {
+      vec2 size = vec2(textureSize(u_normalMap, 0));
+      normal = normalize(texture(u_normalMap, (v_worldXZ + 0.5) / size).xyz * 2.0 - 1.0);
+    }
+    vec3 finalColor = shade(color.rgb, normal, v_height);
     outColor = vec4(mix(u_fogColor, finalColor, fogFactor(v_depth)), 1.0);
   }`;
   }
@@ -865,6 +888,7 @@ class Glitter7engine {
     this.chunks.clear();
     this._solidHeights = new Float32Array(this.MAP_WIDTH * this.MAP_HEIGHT).fill(-1);
     this._surfaces = new Array(this.MAP_WIDTH * this.MAP_HEIGHT);
+    this._normalMapDirty = true;
     this._terrainRampEnabled = this.RAMP_ENABLED;
   }
 
@@ -1067,11 +1091,17 @@ class Glitter7engine {
     if (!this.isInsideMap(mapX, mapY)) return 0;
     if (this._terrainRampEnabled !== this.RAMP_ENABLED) this.invalidateTerrain();
 
-    // Lo que hay en la casilla se calcula una vez; aquí solo queda la rampa
+    const cell = this._getSurfaceCell(mapX, mapY);
+    if (!cell.rampInfo) return cell.top;
+    return Math.max(cell.top, cell.rampY + this.getRampHeight(cell.rampInfo, x - mapX, y - mapY));
+  }
+
+  // Lo que forma la superficie de una casilla (dentro del mapa), calculado una vez
+  _getSurfaceCell(mapX, mapY) {
     const index = mapY * this.MAP_WIDTH + mapX;
     let cell = this._surfaces[index];
     if (cell === undefined) {
-      cell = { top: 0, rampY: 0, rampInfo: null };
+      cell = { top: 0, rampY: 0, rampInfo: null, corners: null };
       for (const obj of this.getCellObjects(mapX, mapY)) {
         if (obj.type === "block") cell.top = Math.max(cell.top, obj.y + obj.height);
         else if (obj.type === "ramp") {
@@ -1081,8 +1111,77 @@ class Glitter7engine {
       }
       this._surfaces[index] = cell;
     }
-    if (!cell.rampInfo) return cell.top;
-    return Math.max(cell.top, cell.rampY + this.getRampHeight(cell.rampInfo, x - mapX, y - mapY));
+    return cell;
+  }
+
+  // Alturas de las 4 esquinas de la superficie de una casilla y por qué
+  // diagonal se parte. null fuera del mapa.
+  _getTopCorners(mapX, mapY) {
+    if (!this.isInsideMap(mapX, mapY)) return null;
+    const cell = this._getSurfaceCell(mapX, mapY);
+    if (!cell.corners) {
+      if (cell.rampInfo) {
+        const c = cell.rampInfo.corners;
+        const y = cell.rampY;
+        cell.corners = {
+          nw: y + c.nw, ne: y + c.ne, se: y + c.se, sw: y + c.sw,
+          splitNwSe: this._rampSplitsNwSe(c),
+        };
+      } else {
+        const h = cell.top;
+        cell.corners = { nw: h, ne: h, se: h, sw: h, splitNwSe: false };
+      }
+    }
+    return cell.corners;
+  }
+
+  // Textura con la normal del terreno en cada esquina del mapa. Los techos y
+  // las rampas la leen por píxel con filtrado bilineal: la luz cambia de forma
+  // continua por las laderas, sin cortes en las diagonales de los triángulos.
+  // Cada esquina promedia la pendiente de las casillas que la comparten a la
+  // misma altura (la más alta): los escalones y acantilados no se mezclan.
+  _buildNormalMap() {
+    const gl = this.gl;
+    const W = this.MAP_WIDTH + 1;
+    const H = this.MAP_HEIGHT + 1;
+    const data = new Uint8Array(W * H * 4);
+    const surfaces = [];
+    for (let gz = 0; gz < H; gz++) {
+      for (let gx = 0; gx < W; gx++) {
+        surfaces.length = 0;
+        let top = -Infinity;
+        for (const [cx, cz, corner] of CORNER_CELLS) {
+          const s = this._getTopCorners(gx + cx, gz + cz);
+          if (!s) continue;
+          surfaces.push(s, corner);
+          top = Math.max(top, s[corner]);
+        }
+        let dx = 0, dz = 0, count = 0;
+        for (let k = 0; k < surfaces.length; k += 2) {
+          const s = surfaces[k];
+          if (Math.abs(s[surfaces[k + 1]] - top) > 1e-4) continue;
+          // Pendiente media de la casilla: hacia el este (x) y hacia el sur (y)
+          dx += (s.ne + s.se - s.nw - s.sw) / 2;
+          dz += (s.sw + s.se - s.nw - s.ne) / 2;
+          count++;
+        }
+        if (count) {
+          dx /= count;
+          dz /= count;
+        }
+        const len = Math.hypot(dx, 1, dz);
+        const i = (gz * W + gx) * 4;
+        data[i] = Math.round((-dx / len * 0.5 + 0.5) * 255);
+        data[i + 1] = Math.round((1 / len * 0.5 + 0.5) * 255);
+        data[i + 2] = Math.round((-dz / len * 0.5 + 0.5) * 255);
+        data[i + 3] = 255;
+      }
+    }
+    gl.bindTexture(gl.TEXTURE_2D, this.normalMapTexture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+    this._normalMapDirty = false;
   }
 
   // Hasta qué altura la casilla es un bloque macizo sin transparencias.
@@ -1135,9 +1234,10 @@ class Glitter7engine {
           if (obj.type === "block") {
             this._bakeBlockWalls(verts, obj, x, y);
             if (!obj.covered) {
+              const top = obj.y + obj.height;
               const i = (y - y0) * CHUNK_SIZE + (x - x0);
               topTiles[i] = obj.tile;
-              topHeights[i] = obj.y + obj.height;
+              topHeights[i] = top;
             }
           } else if (obj.type === "ramp") this._bakeRamp(verts, obj, x, y);
           else if (obj.type === "model3d") models.push(obj);
@@ -1169,12 +1269,12 @@ class Glitter7engine {
     return chunk;
   }
 
-  // Vértices de la malla del terreno: p = [x, altura, y, u, v].
+  // Vértices de la malla del terreno: p = [x, altura, y, u, v, nx, ny, nz].
   // Las caras delanteras van en sentido horario en pantalla (frontFace CW).
   // Los tiles con transparencias se ven por dentro: llevan también la cara de atrás.
-  _pushQuad(verts, tile, nx, ny, nz, a, b, c, d) {
+  _pushQuad(verts, tile, a, b, c, d) {
     const order = this.opaqueTiles.has(tile) ? [a, b, c, a, c, d] : [a, b, c, a, c, d, a, c, b, a, d, c];
-    for (const p of order) verts.push(p[0], p[1], p[2], p[3], p[4], nx, ny, nz, tile);
+    for (const p of order) verts.push(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], tile);
   }
 
   // Une los techos contiguos de igual altura y tile en un solo rectángulo.
@@ -1200,7 +1300,10 @@ class Glitter7engine {
         for (let r = 0; r < d; r++) done.fill(1, i + r * N, i + r * N + w);
 
         const [l, r, n, s] = [x0 + col, x0 + col + w, y0 + row, y0 + row + d];
-        this._pushQuad(verts, tile, 0, 1, 0, [l, h, s, 0, 0], [r, h, s, w, 0], [r, h, n, w, d], [l, h, n, 0, d]);
+        this._pushQuad(
+          verts, tile,
+          [l, h, s, 0, 0, 0, 1, 0], [r, h, s, w, 0, 0, 1, 0], [r, h, n, w, d, 0, 1, 0], [l, h, n, 0, d, 0, 1, 0]
+        );
       }
     }
   }
@@ -1215,9 +1318,9 @@ class Glitter7engine {
       if (bottom >= top) return;
       const [v0, v1] = [bottom - y, height];
       this._pushQuad(
-        verts, tile, dx, 0, dz,
-        [ax, bottom, az, au, v0], [bx, bottom, bz, bu, v0],
-        [bx, top, bz, bu, v1], [ax, top, az, au, v1]
+        verts, tile,
+        [ax, bottom, az, au, v0, dx, 0, dz], [bx, bottom, bz, bu, v0, dx, 0, dz],
+        [bx, top, bz, bu, v1, dx, 0, dz], [ax, top, az, au, v1, dx, 0, dz]
       );
     };
     wall(0, 1, l, s, 0, r, s, 1);
@@ -1784,13 +1887,21 @@ class Glitter7engine {
     // El terreno ya está en coordenadas del mundo
     // Sin caras traseras: los tiles con transparencias ya llevan las dos caras
     gl.vertexAttrib4f(Glitter7engine.ATTRIBS.a_instance, 0, 0, 0, 1);
+    const u = this.blockProgram.uniforms;
+    gl.activeTexture(gl.TEXTURE2); // antes de crearla, para no pisar los tiles
+    if (this._normalMapDirty) this._buildNormalMap();
+    gl.bindTexture(gl.TEXTURE_2D, this.normalMapTexture);
+    gl.uniform1i(u.u_normalMap, 2);
+    gl.uniform1i(u.u_smoothNormals, 1);
     gl.enable(gl.CULL_FACE);
     for (const chunk of chunks) {
       gl.bindVertexArray(chunk.vao);
       gl.drawArrays(gl.TRIANGLES, 0, chunk.vertexCount);
     }
-    // Los bloques sueltos pueden tener transparencias y se ven por dentro
+    // Los bloques sueltos pueden tener transparencias y se ven por dentro.
+    // Tampoco siguen la forma del terreno: usan su propia normal
     gl.disable(gl.CULL_FACE);
+    gl.uniform1i(u.u_smoothNormals, 0);
 
     if (this.blockInstances.count > 0) {
       this.blockInstances.upload();

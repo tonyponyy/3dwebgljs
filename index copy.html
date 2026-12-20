@@ -42,6 +42,7 @@
   <div><span id="velocidad">0</span> km/h</div>
   <div class="teclas">Flechas o WASD: conducir · Espacio: saltar · Mayús: turbo</div>
   <div class="teclas">R: volver al inicio · C: cámara libre · I: iluminación</div>
+  <div class="teclas">N: terreno nuevo · M: terreno de ruido / original</div>
 </div>
 
 <!-- Controles móviles -->
@@ -73,6 +74,15 @@ window.addEventListener('keydown', e => {
   if (e.repeat) return;
   if (key === 'i') engine.toggleIllumination();
   if (key === 'r') kart.reset();
+  if (key === 'n') {
+    semillaTerreno++;
+    usandoRuido = true;
+    cambiarTerreno(generarAlturas(semillaTerreno));
+  }
+  if (key === 'm') {
+    usandoRuido = !usandoRuido;
+    cambiarTerreno(usandoRuido ? generarAlturas(semillaTerreno) : ALTURAS_ORIGINALES);
+  }
   if (key === 'c') {
     camaraLibre = !camaraLibre;
     kart.cameraReady = false;
@@ -199,6 +209,174 @@ for (let x = 89; x <= 94; x++) {
   for (let paso = 1; paso <= 3; paso++) ponerCasilla(x, 67 + paso, 2, 4 - paso);
 }
 
+// ====== Terreno de prueba generado con ruido ======
+// N: terreno nuevo (otra semilla) · M: alternar con las alturas originales
+const TERRENO_DE_PRUEBA = true;
+const PENDIENTE_MAXIMA = 1; // 1 = todo se une con rampas; 2 o más deja acantilados
+const ALTURAS_ORIGINALES = ei.slice();
+const TILES_AGUA = new Set([3, 4]);
+const SALIDA_KART = { x: 121, y: 129 }; // coordenadas del motor
+
+// Ruido de valor suavizado: 0 a 1, continuo entre casillas
+function crearRuido(semilla) {
+  const hash = (x, y) => {
+    let h = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(semilla, 144665);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  };
+  const suave = (t) => t * t * (3 - 2 * t);
+  return (x, y) => {
+    const x0 = Math.floor(x), y0 = Math.floor(y);
+    const fx = suave(x - x0), fy = suave(y - y0);
+    const a = hash(x0, y0), b = hash(x0 + 1, y0), c = hash(x0, y0 + 1), d = hash(x0 + 1, y0 + 1);
+    return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy;
+  };
+}
+
+// Varias capas de ruido, de grande a pequeño (fBm)
+function ruidoFractal(ruido, x, y, escala, capas) {
+  let valor = 0, amplitud = 1, total = 0, frecuencia = 1 / escala;
+  for (let i = 0; i < capas; i++) {
+    valor += ruido(x * frecuencia + i * 31.7, y * frecuencia - i * 17.3) * amplitud;
+    total += amplitud;
+    amplitud *= 0.5;
+    frecuencia *= 2;
+  }
+  return valor / total;
+}
+
+// Como ruidoFractal pero con crestas afiladas: sirve para cordilleras
+function ruidoCrestas(ruido, x, y, escala, capas) {
+  let valor = 0, amplitud = 1, total = 0, frecuencia = 1 / escala;
+  for (let i = 0; i < capas; i++) {
+    const n = 1 - Math.abs(ruido(x * frecuencia + i * 13.1, y * frecuencia - i * 7.7) * 2 - 1);
+    valor += n * n * amplitud;
+    total += amplitud;
+    amplitud *= 0.5;
+    frecuencia *= 2;
+  }
+  return valor / total;
+}
+
+// 0 por debajo de a, 1 por encima de b, con transición suave
+function transicion(a, b, t) {
+  t = Math.min(1, Math.max(0, (t - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+}
+
+// Distancia en casillas hasta el agua o el borde del mapa (búsqueda en anchura)
+function distanciaAlAgua() {
+  const distancia = new Float32Array(MAPA * MAPA).fill(Infinity);
+  const cola = [];
+  for (let y = 0; y < MAPA; y++) {
+    for (let x = 0; x < MAPA; x++) {
+      const i = y * MAPA + x;
+      const borde = Math.min(x, y, MAPA - 1 - x, MAPA - 1 - y) + 1;
+      distancia[i] = TILES_AGUA.has(tileMap[i]) ? 0 : borde;
+      if (distancia[i] === 0) cola.push(i);
+    }
+  }
+  for (let k = 0; k < cola.length; k++) {
+    const i = cola[k], x = i % MAPA, y = (i - x) / MAPA;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= MAPA || ny >= MAPA) continue;
+      const j = ny * MAPA + nx;
+      if (distancia[j] > distancia[i] + 1) {
+        distancia[j] = distancia[i] + 1;
+        cola.push(j);
+      }
+    }
+  }
+  return distancia;
+}
+
+// Ninguna casilla puede quedar más de "maximo" por encima de una vecina
+// (también en diagonal). Solo rebaja: las cimas se convierten en laderas.
+function limitarPendiente(alturas, maximo) {
+  let cambiado = true;
+  while (cambiado) {
+    cambiado = false;
+    for (let y = 0; y < MAPA; y++) {
+      for (let x = 0; x < MAPA; x++) {
+        const i = y * MAPA + x;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx, ny = y + dy;
+            if (nx < 0 || ny < 0 || nx >= MAPA || ny >= MAPA) continue;
+            const limite = alturas[ny * MAPA + nx] + maximo;
+            if (alturas[i] > limite) {
+              alturas[i] = limite;
+              cambiado = true;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Quita los picos y hoyos de una sola casilla, que quedan artificiales
+function quitarPicos(alturas) {
+  for (let y = 1; y < MAPA - 1; y++) {
+    for (let x = 1; x < MAPA - 1; x++) {
+      const i = y * MAPA + x;
+      if (TILES_AGUA.has(tileMap[i])) continue;
+      const vecinas = [alturas[i - 1], alturas[i + 1], alturas[i - MAPA], alturas[i + MAPA]];
+      alturas[i] = Math.min(Math.max(alturas[i], Math.min(...vecinas)), Math.max(...vecinas));
+    }
+  }
+}
+
+// Devuelve un heightMap en el mismo orden que el de la configuración
+function generarAlturas(semilla) {
+  const ruido = crearRuido(semilla);
+  const ruidoZonas = crearRuido(semilla + 101);
+  const ruidoTorsion = crearRuido(semilla + 202);
+  const aguaCerca = distanciaAlAgua();
+  const alturas = new Array(MAPA * MAPA).fill(0);
+
+  for (let y = 0; y < MAPA; y++) {
+    for (let x = 0; x < MAPA; x++) {
+      const i = y * MAPA + x;
+      if (TILES_AGUA.has(tileMap[i])) continue;
+
+      // Coordenadas torcidas por otro ruido: formas orgánicas, sin círculos
+      const tx = x + (ruidoFractal(ruidoTorsion, x, y, 60, 2) - 0.5) * 50;
+      const ty = y + (ruidoFractal(ruidoTorsion, x + 500, y + 500, 60, 2) - 0.5) * 50;
+
+      // Colinas onduladas por todas partes
+      let h = transicion(0.38, 0.75, ruidoFractal(ruido, tx, ty, 60, 4)) * 5;
+
+      // Cordilleras solo en algunas zonas, que crecen poco a poco
+      const zona = transicion(0.45, 0.65, ruidoFractal(ruidoZonas, x, y, 80, 2));
+      h += ruidoCrestas(ruido, tx + 1000, ty, 45, 4) * 14 * zona;
+
+      // Playas: el terreno sube despacio desde el agua
+      h *= transicion(0, 12, aguaCerca[i]);
+
+      // Zona llana alrededor de la salida del kart
+      const salida = Math.hypot(MAPA - 1 - x - SALIDA_KART.x, y - SALIDA_KART.y);
+      h *= transicion(5, 12, salida);
+
+      alturas[i] = Math.round(h);
+    }
+  }
+
+  limitarPendiente(alturas, PENDIENTE_MAXIMA);
+  quitarPicos(alturas);
+  return alturas;
+}
+
+let semillaTerreno = 1;
+let usandoRuido = TERRENO_DE_PRUEBA;
+const alturasIniciales = usandoRuido ? generarAlturas(semillaTerreno) : ALTURAS_ORIGINALES;
+
+function cambiarTerreno(alturas) {
+  engine.setHeightMap(alturas);
+  kart.reset();
+}
+
 // Crear el motor
 const canvas = document.getElementById('glCanvas');
 const engine = new Glitter7engine(canvas, {
@@ -220,7 +398,7 @@ waterWave: 0.2,    // Olas más pronunciadas
   },
   tileSize: 64,
   maxRenderDistance: 100,
-heightMap: ei
+heightMap: alturasIniciales
 
   ,
 
