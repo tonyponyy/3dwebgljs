@@ -444,11 +444,13 @@ class Glitter7engine {
   uniform float u_ambient;
   uniform float u_diffuse;
 
-  vec3 shade(vec3 color, vec3 normal, float height) {
-    // AO solo en las paredes: más oscuras y más aún al pie de cada nivel.
+  // aboveBase: altura del píxel sobre el pie de su pared
+  vec3 shade(vec3 color, vec3 normal, float aboveBase) {
+    // AO solo en las paredes: más oscuras y más aún al pie de la pared (no de
+    // cada nivel: una columna de varios niveles lleva una sola sombra abajo).
     // En rampas y techos no, para que las laderas se vean continuas.
     if (abs(normal.y) < 0.3) {
-      color *= 0.93 * mix(0.8, 1.0, smoothstep(0.0, 0.4, fract(max(height - 0.001, 0.0))));
+      color *= 0.93 * mix(0.8, 1.0, smoothstep(0.0, 0.4, max(aboveBase, 0.0)));
     }
 
     if (u_illumination) {
@@ -474,10 +476,15 @@ class Glitter7engine {
   out vec3 v_normal;
   out float v_height;
   out vec2 v_worldXZ;
+  out float v_base;
   flat out float v_layer;
 
   void main() {
     float height = a_instance.w;
+    // Las paredes del terreno llevan en la longitud de la normal 1 + la altura
+    // de su pie; en los bloques sueltos el pie es la base del bloque
+    float normalLength = length(a_normal);
+    v_base = normalLength > 1.001 ? normalLength - 1.0 : a_instance.y;
     vec3 worldPos = a_position * vec3(1.0, height, 1.0) + a_instance.xyz;
     gl_Position = u_viewProj * vec4(worldPos, 1.0);
 
@@ -501,6 +508,7 @@ class Glitter7engine {
   in vec3 v_normal;
   in float v_height;
   in vec2 v_worldXZ;
+  in float v_base;
   flat in float v_layer;
   out vec4 outColor;
   uniform sampler2D u_normalMap; // normales del terreno, una por esquina del mapa
@@ -518,7 +526,7 @@ class Glitter7engine {
       vec2 size = vec2(textureSize(u_normalMap, 0));
       normal = normalize(texture(u_normalMap, (v_worldXZ + 0.5) / size).xyz * 2.0 - 1.0);
     }
-    vec3 finalColor = shade(color.rgb, normal, v_height);
+    vec3 finalColor = shade(color.rgb, normal, v_height - v_base);
     outColor = vec4(mix(u_fogColor, finalColor, fogFactor(v_depth)), 1.0);
   }`;
   }
@@ -541,9 +549,11 @@ class Glitter7engine {
   out float v_height;
   out vec3 v_localPos; // posición local escalada para tileRepeat
   out vec3 v_color;
+  out float v_base; // pie del modelo
   flat out vec4 v_options;
 
   void main() {
+    v_base = a_instance.y;
     v_localPos = a_rotation * a_position * a_instance.w;
     vec3 worldPos = v_localPos + a_instance.xyz;
     gl_Position = u_viewProj * vec4(worldPos, 1.0);
@@ -566,6 +576,7 @@ class Glitter7engine {
   in float v_height;
   in vec3 v_localPos;
   in vec3 v_color;
+  in float v_base;
   flat in vec4 v_options;
   out vec4 outColor;
   ${this.getTilesGLSL()}
@@ -589,7 +600,7 @@ class Glitter7engine {
     vec4 color = unpremultiply(texture(u_tiles, vec3(uv, v_options.x - 1.0)));
     if (v_options.w > 0.5) color = vec4(v_color, 1.0);
     if (color.a < 0.1) discard;
-    vec3 finalColor = shade(color.rgb, normal, v_height);
+    vec3 finalColor = shade(color.rgb, normal, v_height - v_base);
     outColor = vec4(mix(u_fogColor, finalColor, fogFactor(v_depth)), 1.0);
   }`;
   }
@@ -1404,10 +1415,12 @@ class Glitter7engine {
       );
       if (bottom >= top) return;
       const [v0, v1] = [bottom - y, height];
+      // Normal de longitud 1 + bottom: el shader saca de ahí el pie de la pared
+      const [nx, nz] = [dx * (1 + bottom), dz * (1 + bottom)];
       this._pushQuad(
         verts, tile,
-        [ax, bottom, az, au, v0, dx, 0, dz], [bx, bottom, bz, bu, v0, dx, 0, dz],
-        [bx, top, bz, bu, v1, dx, 0, dz], [ax, top, az, au, v1, dx, 0, dz]
+        [ax, bottom, az, au, v0, nx, 0, nz], [bx, bottom, bz, bu, v0, nx, 0, nz],
+        [bx, top, bz, bu, v1, nx, 0, nz], [ax, top, az, au, v1, nx, 0, nz]
       );
     };
     wall(0, 1, l, s, 0, r, s, 1);
@@ -1424,18 +1437,23 @@ class Glitter7engine {
     const orders = opaque ? [[0, 8, 16]] : [[0, 8, 16], [0, 16, 8]];
     for (let t = 0; t < v.length; t += 24) {
       const isWall = v[t + 6] === 0;
+      let normalScale = 1;
       if (isWall) {
         // Lateral tapado por la casilla vecina: no se dibuja
         const [dx, dz] = [v[t + 5], v[t + 7]];
         const top = y + Math.max(v[t + 1], v[t + 9], v[t + 17]);
-        if (this._getSolidHeight(mapX + dx, mapY + dz) >= y + 1) continue;
-        if (this._getNeighborEdgeHeight(mapX, mapY, dx, dz) >= top) continue;
+        const solid = this._getSolidHeight(mapX + dx, mapY + dz);
+        const edge = this._getNeighborEdgeHeight(mapX, mapY, dx, dz);
+        if (solid >= y + 1) continue;
+        if (edge >= top) continue;
+        // Sigue la pared del bloque de debajo: el mismo pie (ver _bakeBlockWalls)
+        normalScale = 1 + Math.max(0, solid, edge);
       }
       for (const order of orders) {
         for (const k of order) {
           const i = t + k;
           out.push(x + v[i], y + v[i + 1], z + v[i + 2]);
-          out.push(v[i + 3], v[i + 4], v[i + 5], v[i + 6], v[i + 7], tile);
+          out.push(v[i + 3], v[i + 4], v[i + 5] * normalScale, v[i + 6] * normalScale, v[i + 7] * normalScale, tile);
         }
       }
     }
